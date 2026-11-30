@@ -9,6 +9,8 @@ import type {
 	PropertyPath,
 	QueryOptions,
 	Read,
+	Selected,
+	SelectionPath,
 } from "apiplatform-fetch-builder";
 
 import type { CompanyIri, Company } from "./types/company.ts";
@@ -161,3 +163,34 @@ const names = async <I extends AnyIri, T extends { name: string }>(
 	return [one.name, ...page.member.map((member) => member.name)];
 };
 console.log(await names(companiesService, 1), listed.totalItems);
+
+// Options of the request: next to the query of a read, after the body of a write
+const controller = new AbortController();
+const cancellable = await companiesService.getAll({
+	pageSize: 10,
+	signal: controller.signal,
+});
+await companiesService.update(
+	1,
+	{ name: "Acme" },
+	{ signal: controller.signal },
+);
+console.log(cancellable.totalItems);
+
+// A name for a company reduced to some properties, wherever it was read
+type CompanyLabel = Selected<Company, CompanyIri, "name" | "ceo.email">;
+
+const labelOf = (label: CompanyLabel) => `${label.name} (${label.ceo.email})`;
+
+const labelled = await companiesService.get(1, {
+	properties: ["name", "website", "ceo.email"],
+});
+console.log(labelOf(labelled), companies.member.length);
+
+// A function generic over the selection, which adds the properties of its caller to its own
+const named = <P extends SelectionPath<Collection<Company, CompanyIri>>[]>(
+	...properties: P
+) => companiesService.getAll({ properties: ["name", ...properties] });
+
+const withCeo = await named("website", "ceo.email");
+console.log(withCeo.member.map(labelOf), withCeo.member[0]?.website);

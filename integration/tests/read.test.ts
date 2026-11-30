@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import type { Collection, GetAllPagesProgress } from "../../src/index.ts";
 
 import { api, hydraPrefix, tasks, unprefixed, users } from "./api.ts";
-import type { User, UserIri } from "./api.ts";
+import type { CompanyIri, User, UserIri } from "./api.ts";
 
 const names = (members: { name: string }[]) => members.map(({ name }) => name);
 
@@ -157,6 +157,23 @@ describe("reading an item", () => {
 				"@type": "Company",
 				name: "Globex",
 			},
+		});
+	});
+});
+
+describe("reading an item with a longer path", () => {
+	test("should leave a relation embedded without its properties when the path matches nothing", async () => {
+		const user = await users.get(6, {
+			properties: ["company.adress.country.region.name"],
+		});
+		const company: CompanyIri | undefined = user.company?.["@id"];
+
+		assert.equal(company, "/api/companies/2");
+		assert.deepEqual(user, {
+			"@context": "/api/contexts/User",
+			"@id": "/api/users/6",
+			"@type": "User",
+			company: { "@id": "/api/companies/2", "@type": "Company" },
 		});
 	});
 });

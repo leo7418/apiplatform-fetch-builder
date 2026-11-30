@@ -1487,7 +1487,12 @@ describe("fetch-builder request body", () => {
 				refreshFetcher
 					.post<object, ReadableStream>("/media")
 					.fetch(new Blob(["abc"]).stream()),
-			{ name: "ApiError", status: 401 },
+			{
+				name: "ApiError",
+				status: 401,
+				method: "POST",
+				url: "https://example.com/media",
+			},
 		);
 		assert.equal(refreshAuth.mock.callCount(), 1);
 		assert.equal(fetchMock.mock.callCount(), 1);
@@ -1588,6 +1593,48 @@ describe("fetch-builder error headers", () => {
 				return true;
 			},
 		);
+	});
+});
+
+describe("fetch-builder error request", () => {
+	test("should give the method and the URL of the request that failed", async () => {
+		const api = fetchBuilder("https://example.com/api");
+		const failures: [string, string][] = [];
+		const record = (error: unknown) => {
+			assert.ok(error instanceof ApiError);
+			failures.push([error.method, error.url]);
+		};
+
+		global.fetch = async () =>
+			new Response(JSON.stringify({ detail: "Not found" }), { status: 404 });
+		await api
+			.get<object>("/users")
+			.withQuery({ pageIndex: 1, filters: [{ id: "name", value: "a b" }] })
+			.fetch()
+			.catch(record);
+		await api.patch<object, object>("/users/1").fetch({}).catch(record);
+		await api.delete("/api/users/1").fetchRaw().catch(record);
+
+		global.fetch = async () => new Response("<html></html>", { status: 200 });
+		await api.get<object>("/users/1").fetch().catch(record);
+
+		global.fetch = async () =>
+			new Response(null, { status: 302, headers: { Location: "/login" } });
+		await api.post<object>("/users").fetch().catch(record);
+
+		assert.deepStrictEqual(failures, [
+			["GET", "https://example.com/api/users?page=2&name=a+b"],
+			["PATCH", "https://example.com/api/users/1"],
+			["DELETE", "https://example.com/api/users/1"],
+			["GET", "https://example.com/api/users/1"],
+			["POST", "https://example.com/api/users"],
+		]);
+	});
+
+	test("should leave them empty on an error that does not come from a request", () => {
+		const error = new ApiError(401, null);
+
+		assert.deepStrictEqual([error.method, error.url], ["", ""]);
 	});
 });
 

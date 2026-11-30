@@ -20,6 +20,36 @@ describe("errors", () => {
 		);
 	});
 
+	test("should give the method and the URL of the request that failed", async () => {
+		await assert.rejects(
+			() => users.get(999, { properties: ["name"] }),
+			(error) => {
+				assert.ok(error instanceof ApiError);
+				assert.equal(error.method, "GET");
+				assert.equal(
+					error.url,
+					`${process.env.API_URL}/users/999?properties%5B%5D=name`,
+				);
+				return true;
+			},
+		);
+	});
+
+	test("should reject a read whose signal is aborted", async () => {
+		const controller = new AbortController();
+		const pending = tasks.getAllPages({ signal: controller.signal });
+		controller.abort();
+
+		await assert.rejects(() => pending, { name: "AbortError" });
+		await assert.rejects(() => users.get(1, { signal: controller.signal }), {
+			name: "AbortError",
+		});
+		await assert.rejects(
+			() => users.update(1, { name: "Aborted" }, { signal: controller.signal }),
+			{ name: "AbortError" },
+		);
+	});
+
 	test("should recognise an error of API Platform 3.4, which only carries the prefixed title", async () => {
 		await assert.rejects(
 			() => users.get(999),

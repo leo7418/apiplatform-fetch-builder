@@ -148,13 +148,13 @@ describe("entityServiceBuilder", () => {
 			).mock.callCount(),
 			1,
 		);
-		assert.strictEqual(
+		assert.deepStrictEqual(
 			(
 				getMocked.mock.calls[0].result!.withQuery as unknown as Mock<
-					(...args: unknown[]) => unknown
+					(given: typeof query) => unknown
 				>
-			).mock.calls[0].arguments[0],
-			query,
+			).mock.calls[0].arguments[0].properties,
+			query.properties,
 		);
 		assert.deepStrictEqual(result, response);
 	});
@@ -231,13 +231,13 @@ describe("entityServiceBuilder", () => {
 			).mock.callCount(),
 			1,
 		);
-		assert.strictEqual(
+		assert.deepStrictEqual(
 			(
 				getMocked.mock.calls[0].result!.withQuery as unknown as Mock<
-					(...args: unknown[]) => unknown
+					(given: typeof query) => unknown
 				>
-			).mock.calls[0].arguments[0],
-			query,
+			).mock.calls[0].arguments[0].properties,
+			query.properties,
 		);
 		assert.deepStrictEqual(result, response);
 	});
@@ -1202,6 +1202,141 @@ describe("entityServiceBuilder", () => {
 			status: 403,
 			body: { detail: "Forbidden" },
 		});
+	});
+
+	test("getAllPages: should send its request options with every page", async () => {
+		const { entityService } = makeService();
+		const controller = new AbortController();
+		const requests: [string, boolean, string | null][] = [];
+
+		global.fetch = async (input, init) => {
+			const url = new URL(input.toString());
+			const page = Number(url.searchParams.get("page")) || 1;
+			requests.push([
+				url.search,
+				init?.signal === controller.signal,
+				new Headers(init?.headers).get("X-Tenant"),
+			]);
+			return new Response(
+				JSON.stringify({
+					member: [makeItem(page, `Entity ${page}`)],
+					totalItems: 3,
+					view: {
+						"@id": `${entityPath}?page=${page}`,
+						...(page < 3 && { next: `${entityPath}?page=${page + 1}` }),
+					},
+				}),
+				{ status: 200 },
+			);
+		};
+
+		const result = await entityService.getAllPages({
+			pageSize: 1,
+			signal: controller.signal,
+			headers: { "X-Tenant": "acme" },
+		});
+
+		assert.equal(result.member.length, 3);
+		assert.deepStrictEqual(requests, [
+			["?itemsPerPage=1", true, "acme"],
+			["?page=2", true, "acme"],
+			["?page=3", true, "acme"],
+		]);
+	});
+
+	test("getAllPages: should stop reading when its signal is aborted", async () => {
+		const { entityService } = makeService();
+		const controller = new AbortController();
+		const fetchMock = mock.fn(async (_input: unknown, init?: RequestInit) => {
+			init?.signal?.throwIfAborted();
+			return new Response(
+				JSON.stringify({
+					member: [makeItem(1, "Entity 1")],
+					totalItems: 3,
+				}),
+				{ status: 200 },
+			);
+		});
+		global.fetch = fetchMock;
+
+		await assert.rejects(
+			() =>
+				entityService.getAllPages({ signal: controller.signal }, ({ page }) => {
+					if (page === 1) {
+						controller.abort();
+					}
+				}),
+			{ name: "AbortError" },
+		);
+		assert.equal(fetchMock.mock.callCount(), 2);
+	});
+
+	test("should send the request options of a read next to its query", async () => {
+		const { entityService } = makeService();
+		const controller = new AbortController();
+		const requests: [string, boolean, string | null][] = [];
+
+		global.fetch = async (input, init) => {
+			requests.push([
+				input.toString(),
+				init?.signal === controller.signal,
+				new Headers(init?.headers).get("X-Tenant"),
+			]);
+			return new Response(JSON.stringify({ member: [] }), { status: 200 });
+		};
+
+		const options = {
+			signal: controller.signal,
+			headers: { "X-Tenant": "acme" },
+		};
+		await entityService.get(1, options);
+		await entityService.get(1, { ...options, properties: ["name"] });
+		await entityService.getAll(options);
+		await entityService.getAll({ ...options, pageSize: 10 });
+
+		assert.deepStrictEqual(requests, [
+			["https://example.com/entities/1", true, "acme"],
+			["https://example.com/entities/1?properties%5B%5D=name", true, "acme"],
+			["https://example.com/entities", true, "acme"],
+			["https://example.com/entities?itemsPerPage=10", true, "acme"],
+		]);
+	});
+
+	test("should send the request options of a write after its body", async () => {
+		const { entityService } = makeService();
+		const controller = new AbortController();
+		const requests: unknown[][] = [];
+
+		global.fetch = async (input, init) => {
+			requests.push([
+				init?.method,
+				new URL(input.toString()).pathname,
+				init?.body,
+				init?.signal === controller.signal,
+			]);
+			return new Response(JSON.stringify({}), { status: 200 });
+		};
+
+		const options = { signal: controller.signal };
+		await entityService.create({ name: "A" }, options);
+		await entityService.update(1, { name: "B" }, options);
+		await entityService.update("/entities/2", { name: "B" }, options);
+		await entityService.replace(3, { name: "C" }, options);
+		await entityService.upsert({ name: "D" }, options);
+		await entityService.upsert({ id: 4, name: "D" }, options);
+		await entityService.upsert({ "@id": "/entities/5", name: "D" }, options);
+		await entityService.delete(6, options);
+
+		assert.deepStrictEqual(requests, [
+			["POST", "/entities", '{"name":"A"}', true],
+			["PATCH", "/entities/1", '{"name":"B"}', true],
+			["PATCH", "/entities/2", '{"name":"B"}', true],
+			["PUT", "/entities/3", '{"name":"C"}', true],
+			["POST", "/entities", '{"name":"D"}', true],
+			["PATCH", "/entities/4", '{"name":"D"}', true],
+			["PATCH", "/entities/5", '{"name":"D"}', true],
+			["DELETE", "/entities/6", undefined, true],
+		]);
 	});
 
 	test("should delete an entity by Iri", async () => {

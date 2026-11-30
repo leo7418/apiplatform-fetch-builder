@@ -1,6 +1,6 @@
 import { ApiError } from "./api-error.ts";
 import { isObject, isPlainObject, last, toPath } from "./utils.ts";
-import type { PropertyPath } from "../types/property-path.ts";
+import type { PropertyPath, SelectionPath } from "../types/property-path.ts";
 import type { PropertyValue } from "../types/property-value.ts";
 
 type FetchMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -9,10 +9,7 @@ type HeadersInput = NonNullable<ConstructorParameters<typeof Headers>[0]>;
 
 export type FetchOptions = Omit<RequestInit, "method" | "body">;
 
-type RequestOptions = FetchOptions & {
-	body?: unknown;
-	searchParams?: URLSearchParams;
-};
+type RequestOptions = FetchOptions & { body?: unknown };
 
 type AnyQueryOptions = {
 	pagination?: boolean;
@@ -36,14 +33,14 @@ type AnyQueryOptions = {
 
 export type QueryOptions<
 	Out extends object,
-	P extends PropertyPath<Out>[] | undefined,
+	P extends SelectionPath<Out>[] | undefined,
 	Sorted extends object = Out,
 > = {
 	sortBy?: {
 		id: [PropertyPath<Sorted>] extends [never]
 			? string
 			: Sorted extends { "@type": string | string[] }
-				? PropertyPath<Sorted>
+				? SelectionPath<Sorted>
 				: PropertyPath<Sorted> | (string & {});
 		desc: boolean;
 	}[];
@@ -87,7 +84,7 @@ export type BuilderConfig = Omit<RequestInit, "method" | "body" | "headers"> & {
 
 export type SelectionBuilder<
 	Out extends object,
-	P extends PropertyPath<Out>[],
+	P extends SelectionPath<Out>[],
 > = {
 	fetch: (options?: FetchOptions) => Promise<PropertyValue<Out, P[number]>>;
 	fetchRaw: (options?: FetchOptions) => Promise<Response>;
@@ -98,7 +95,7 @@ export type GetBuilder<Out extends object> = {
 	fetch: (options?: FetchOptions) => Promise<Out>;
 	fetchRaw: (options?: FetchOptions) => Promise<Response>;
 	withHeaders: (headers: HeadersInput | undefined) => GetBuilder<Out>;
-	withQuery: <P extends PropertyPath<Out>[] = []>(
+	withQuery: <P extends SelectionPath<Out>[] = []>(
 		query: QueryOptions<Out, P>,
 	) => SelectionBuilder<Out, P>;
 };
@@ -350,9 +347,9 @@ const createFetcher = (
 		options: RequestOptions,
 		headers: Headers,
 	): Promise<globalThis.Response> => {
-		const { body, searchParams, ...restOptions } = options;
+		const { body, ...restOptions } = options;
 
-		return fetch(buildURL(url, searchParams), {
+		return fetch(url, {
 			...init,
 			...(isStream(body) && { duplex: "half" }),
 			...restOptions,
@@ -389,7 +386,7 @@ const createFetcher = (
 				throw new ApiError(
 					401,
 					parseErrorBody(unauthorizedBodies.get(response)!),
-					{ headers: response.headers },
+					{ headers: response.headers, method, url },
 				);
 			}
 			({ credentials, response } = await attempt(headers));
@@ -450,7 +447,12 @@ const createFetcher = (
 			throw new ApiError(
 				response.status,
 				parseErrorBody(await response.text()),
-				{ message: "Redirect not followed", headers: response.headers },
+				{
+					message: "Redirect not followed",
+					headers: response.headers,
+					method,
+					url,
+				},
 			);
 		}
 
@@ -479,6 +481,8 @@ const createFetcher = (
 				),
 				{
 					headers: response.headers,
+					method,
+					url,
 					...(refreshFailure && { cause: refreshFailure.cause }),
 				},
 			);
@@ -504,6 +508,8 @@ const createFetcher = (
 			throw new ApiError(response.status, text, {
 				message: "Response is not JSON",
 				headers: response.headers,
+				method,
+				url,
 			});
 		}
 	};
@@ -516,24 +522,27 @@ const createFetcher = (
 				: state.body;
 		const takesBody =
 			state.method !== "GET" && state.method !== "DELETE" && !given;
-		const prepare = (args: unknown[]): RequestOptions => {
+		const prepare = (
+			args: unknown[],
+		): [string, FetchMethod, RequestOptions] => {
 			const [body, options] = (takesBody ? args : [given?.value, args[0]]) as [
 				unknown,
 				FetchOptions | undefined,
 			];
-			return {
-				...options,
-				headers: mergeHeaders(...state.headers, options?.headers),
-				body,
-				searchParams: query && buildQuery(query),
-			};
+			return [
+				buildURL(state.url, query && buildQuery(query)),
+				state.method,
+				{
+					...options,
+					headers: mergeHeaders(...state.headers, options?.headers),
+					body,
+				},
+			];
 		};
 
 		return {
-			fetch: async (...args: unknown[]) =>
-				request(state.url, state.method, prepare(args)),
-			fetchRaw: async (...args: unknown[]) =>
-				send(state.url, state.method, prepare(args)),
+			fetch: async (...args: unknown[]) => request(...prepare(args)),
+			fetchRaw: async (...args: unknown[]) => send(...prepare(args)),
 			withHeaders: (headers: HeadersInput | undefined) =>
 				makeBuilder<Builder>({
 					...state,

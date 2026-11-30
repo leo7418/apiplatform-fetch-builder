@@ -7,17 +7,29 @@ export class ApiError extends Error {
 	readonly body: unknown;
 	/** Headers of the error response; empty when the error does not come from a response. */
 	readonly headers: Headers;
+	/** Method of the request; empty when the error does not come from a request. */
+	readonly method: string;
+	/** URL of the request, with its query; empty when the error does not come from a request. */
+	readonly url: string;
 
 	constructor(
 		status: number,
 		body: unknown,
-		options: { message?: string; cause?: unknown; headers?: Headers } = {},
+		options: {
+			message?: string;
+			cause?: unknown;
+			headers?: Headers;
+			method?: string;
+			url?: string;
+		} = {},
 	) {
 		super(options.message ?? `Request failed with status ${status}`, options);
 		this.name = "ApiError";
 		this.status = status;
 		this.body = body;
 		this.headers = options.headers ?? new Headers();
+		this.method = options.method ?? "";
+		this.url = options.url ?? "";
 	}
 }
 

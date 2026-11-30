@@ -3,7 +3,7 @@ import type { AnyIri } from "./iri.ts";
 import type { Embedded, Item } from "./item.ts";
 import type { HydraKeys, HydraPrefix } from "./register.ts";
 
-type WithoutContext<T> = T extends { "@context": unknown }
+export type WithoutContext<T> = T extends { "@context": unknown }
 	? Omit<T, "@context">
 	: T;
 

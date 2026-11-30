@@ -16,7 +16,11 @@ export type Head<T extends string> = T extends `${infer First}.${string}`
 	: T;
 
 export type Tail<T extends string> = T extends `${string}.${infer Rest}`
-	? Rest
+	? string extends Rest
+		? T extends `${string}.${string}.${string}.${string}.${string}`
+			? never
+			: Rest
+		: Rest
 	: never;
 
 export type Simplify<T> = T extends Leaf
