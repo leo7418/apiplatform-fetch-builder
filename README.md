@@ -40,7 +40,7 @@
 
 ## Scope
 
-The library types and sends JSON-LD requests. It does not retry, time out, cache or deduplicate them: leave that to the caller, for instance TanStack Query, and pass its `signal` to `fetch({ signal })`. A response that is not JSON, such as a file download, is read with `fetchRaw()`.
+The library types and sends JSON-LD requests. It does not retry, time out, cache or deduplicate them: leave that to the caller, for instance TanStack Query, and pass its `signal` to `fetch({ signal })` or to the method of a service. A response that is not JSON, such as a file download, is read with `fetchRaw()`.
 
 ## Requirements
 
@@ -174,7 +174,7 @@ const tenantApi = api.clone({ headers: { "X-Tenant": "acme" } });
 
 ## Error handling
 
-Every `.fetch()` resolves with the body of the response. A response that is not OK rejects with an `ApiError` carrying the HTTP `status`, the `body` sent by the API (parsed JSON, or the raw text when it is not JSON) and the `headers` of the response.
+Every `.fetch()` resolves with the body of the response. A response that is not OK rejects with an `ApiError` carrying the HTTP `status`, the `body` sent by the API (parsed JSON, or the raw text when it is not JSON) and the `headers` of the response, with the `method` and the `url` of the request.
 
 ```ts
 import { ApiError } from "apiplatform-fetch-builder";
@@ -183,7 +183,7 @@ try {
   await api.get<User>("/users/1").fetch();
 } catch (error) {
   if (error instanceof ApiError && error.status === 404) {
-    console.log(error.body);
+    console.log(error.method, error.url, error.body); // GET https://api.example.com/users/1 …
   }
 }
 ```
@@ -315,6 +315,11 @@ await userService.upsert({ "@id": "/users/1", name: "Dave" });          // → P
 // Delete
 await userService.delete(1);
 await userService.delete("/users/1");
+
+// Options of the request (signal, headers…): next to the query of a read, after the body of a write
+const controller = new AbortController();
+const page = await userService.getAll({ pageSize: 10, signal: controller.signal });
+await userService.update(1, { name: "Bob" }, { signal: controller.signal });
 ```
 
 ### Model of a resource
@@ -538,12 +543,13 @@ The body is sent as JSON. A `FormData`, `Blob`, `URLSearchParams`, binary buffer
 
 ### `AbortSignal`
 
-All `.fetch()` methods accept a standard `RequestInit` `signal` option:
+All `.fetch()` methods accept a standard `RequestInit` `signal` option, and so do the methods of a service:
 
 ```ts
 const controller = new AbortController();
 const pending = api.get<User>("/users/1").fetch({ signal: controller.signal });
-controller.abort(); // `pending` rejects with an AbortError
+const listed = userService.getAll({ signal: controller.signal });
+controller.abort(); // `pending` and `listed` reject with an AbortError
 ```
 
 ---
@@ -555,9 +561,9 @@ controller.abort(); // `pending` rejects with an AbortError
 | `pagination` | `boolean` | Enables or disables pagination. Ignored unless the API allows it (`pagination_client_enabled`); a resource with `strictQueryParameterValidation` answers 400 instead |
 | `pageIndex` | `number` | 0-based page index |
 | `pageSize` | `number` | Items per page. Ignored unless the API allows it (`pagination_client_items_per_page`); a resource with `strictQueryParameterValidation` answers 400 instead |
-| `sortBy` | `{ id: PropertyPath, desc: boolean }[]` | Sort fields (type-safe) |
+| `sortBy` | `{ id: SelectionPath, desc: boolean }[]` | Sort fields (type-safe) |
 | `filters` | `{ id: PropertyPath \| string, value: ... }[]` | Filters: property paths are suggested, any other filter name (`exists`, a custom one) is accepted. An array is sent as one `name[]` parameter per value, so an empty array does not filter. A date goes in a record, as the date filter of API Platform expects: `{ after: date }`, `{ before: date }`; it is sent as an ISO string, and a bound that is `null` or `undefined` is left out |
-| `properties` | `PropertyPath[]` | Partial response selection. Ignored by a resource that does not declare the property filter; a resource with `strictQueryParameterValidation` answers 400 instead |
+| `properties` | `SelectionPath[]` | Partial response selection. Ignored by a resource that does not declare the property filter; a resource with `strictQueryParameterValidation` answers 400 instead |
 
 Only the options that are set are sent; the API defaults apply to the others.
 
@@ -568,7 +574,7 @@ const logs = entityServiceBuilder<LogIri, Log, { pagination: "partial" }>(api, "
 const users = entityServiceBuilder<UserIri, User, { collection: UserList }>(api, "/users");
 ```
 
-`properties` narrows the type of the response, whether it is typed as an `Item`, a `Collection`, a plain object or an array of them, and the way a relation is declared tells how the API serializes it:
+`properties` narrows the type of the response, whether it is typed as an `Item`, a `Collection`, a plain object or an array of them. A selected property stays optional or `readonly` as the model declares it, and the way a relation is declared tells how the API serializes it:
 
 | Declaration | Meaning | Type a service reads without `properties` | Type once selected |
 |-------------|---------|--------------------------------------------|--------------------|
@@ -580,36 +586,40 @@ const users = entityServiceBuilder<UserIri, User, { collection: UserList }>(api,
 
 A route that serializes a resource in another way is typed with its own model. Without `properties`, a service types a relation declared as `Company | CompanyIri` as the IRI the API returns, so `companies.get(user.company)` needs no check: this holds for everything a service resolves with, its writes included, at the first level of the model. `fetchBuilder` resolves with the type it was given: `Read<User>` is the model read that way, for `api.get<Item<Read<User>, UserIri>>("/users/1")`; with `properties`, give it the model itself. A property whose value is `null` is left out by default, see [Model of a resource](#model-of-a-resource); a nested object left with no property is written as an empty array.
 
+`PropertyPath<T>` lists the paths of a model down to four segments, which `properties` and `sortBy` suggest and check. Both also take a longer path, such as `company.address.country.region.name`, when its first segment holds an object or a relation; `SelectionPath<T>` is the type of all the paths they take. A longer path narrows the response like any other, but its segments are not checked one by one. One that does not exist selects nothing: the object it was looked for in comes without the property, and a relation with its `@id` and `@type` only, as the API then sends it. A segment that is not a literal, such as a name put in a template string, is typed the same way outside a record, whatever the API sends for it.
+
 ---
 
 ### `entityServiceBuilder` methods
 
 | Method | Description |
 |--------|-------------|
-| `create(body)` | POST — creates a new resource. The body is sent without the JSON-LD keys and with its embedded resources as IRIs; an `id` is kept, for identifiers generated by the client, unless it is the one of the `@id` the body carries, as in a copied item |
+| `create(body, options?)` | POST — creates a new resource. The body is sent without the JSON-LD keys and with its embedded resources as IRIs; an `id` is kept, for identifiers generated by the client, unless it is the one of the `@id` the body carries, as in a copied item |
 | `get(idOrIri, query?)` | GET — fetches a single resource |
 | `getAll(query?)` | GET — fetches the collection (one page) |
 | `getAllPages(onProgress?)` | GET — fetches all pages, concatenates members. Follows the `next` link of each page, so page, partial and cursor pagination all work. `onProgress` can return `false` to stop early, before any item is read when it does so on page 0. Pages of 100 items are requested unless `pageSize` is given; a resource that refuses the parameter is read with its own page size |
 | `getAllPages(query, onProgress?)` | Same with filters/sorting/pageSize |
-| `update(idOrIri, body)` or `update(bodyWithId)` | PATCH — the body is sent without `id` and the JSON-LD keys (`@id`, `@type`, `@context`), and with its embedded resources as IRIs. The body follows the [model of the resource](#model-of-a-resource): every property is optional, a relation is its IRI, and naming a `readonly` property is a compile error |
-| `replace(idOrIri, body)` or `replace(bodyWithId)` | PUT — same rule for the body, except that every property that is not nullable is required, since a standard `PUT` resets what is left out. API Platform 4 and later do not expose `PUT` by default: the resource has to declare the operation |
-| `upsert(body)` | POST if there is no id (absent, `null` or empty, or an `@id` the API generated without an `id`), PATCH if `@id` or `id` is present |
-| `delete(idOrIri)` | DELETE |
+| `update(idOrIri, body, options?)` or `update(bodyWithId)` | PATCH — the body is sent without `id` and the JSON-LD keys (`@id`, `@type`, `@context`), and with its embedded resources as IRIs. The body follows the [model of the resource](#model-of-a-resource): every property is optional, a relation is its IRI, and naming a `readonly` property is a compile error |
+| `replace(idOrIri, body, options?)` or `replace(bodyWithId)` | PUT — same rule for the body, except that every property that is not nullable is required, since a standard `PUT` resets what is left out. API Platform 4 and later do not expose `PUT` by default: the resource has to declare the operation |
+| `upsert(body, options?)` | POST if there is no id (absent, `null` or empty, or an `@id` the API generated without an `id`), PATCH if `@id` or `id` is present |
+| `delete(idOrIri, options?)` | DELETE |
 
 An identifier is URL-encoded into the path of the resource; an IRI is requested as it is.
+
+The methods take the options of `fetch()`, such as `signal` and `headers`. A read takes them next to its query, `getAll({ pageSize: 20, signal })`, and `getAllPages` sends them with every page; a write and `delete` take them as their last argument, `update(1, body, { signal })`. `update(bodyWithId)` and `replace(bodyWithId)` take none: `upsert(bodyWithId, options)` sends the same `PATCH` with options, and a `PUT` takes them with its id.
 
 ## Recipes
 
 ### Typing a custom search endpoint
 
-`withQuery` narrows the response of a `GET`. For an endpoint that takes `properties` another way, such as a `POST /search` reading them from the body, `PropertyPath` and `PropertyValue` give the same narrowing:
+`withQuery` narrows the response of a `GET`. For an endpoint that takes `properties` another way, such as a `POST /search` reading them from the body, `SelectionPath` and `PropertyValue` give the same narrowing:
 
 ```ts
-import type { PropertyPath, PropertyValue } from "apiplatform-fetch-builder";
+import type { PropertyValue, SelectionPath } from "apiplatform-fetch-builder";
 
 const search =
   <Out extends object>(url: string) =>
-  <P extends PropertyPath<Out>[]>(body: { properties: P }) =>
+  <P extends SelectionPath<Out>[]>(body: { properties: P }) =>
     api.post<PropertyValue<Out, P[number]>, { properties: P }>(url).fetch(body);
 
 const users = await search<Collection<User>>("/users/search")({
@@ -618,6 +628,22 @@ const users = await search<Collection<User>>("/users/search")({
 
 users.member[0].name; // string
 users.member[0].email; // compile error: not selected
+```
+
+### Naming a selected resource
+
+A component that receives a resource read with `properties` needs a name for its type. `Selected` gives the resource reduced to some of its properties, as a collection or a relation carries it, without `@context`: the same resource read on its own fits it too.
+
+```ts
+import type { Selected } from "apiplatform-fetch-builder";
+
+type UserLabel = Selected<User, UserIri, "name" | "company.name">;
+
+const labelOf = (user: UserLabel) => `${user.name} (${user.company.name})`;
+
+const page = await userService.getAll({ properties: ["name", "company.name"] });
+page.member.map(labelOf);
+labelOf(await userService.get(1, { properties: ["name", "email", "company.name"] }));
 ```
 
 ### Wrapping a service in generic code
@@ -646,6 +672,22 @@ const load = <I extends AnyIri, T extends object>(
   id: IriId<I>,
 ): Promise<Item<Read<T>, I>> => service.get(id);
 ```
+
+A function can be generic over the selection too, to add the properties of its caller to its own:
+
+```ts
+import type { Collection, SelectionPath } from "apiplatform-fetch-builder";
+
+const listUsers = <P extends SelectionPath<Collection<User, UserIri>>[]>(
+  ...properties: P
+) => userService.getAll({ properties: ["name", ...properties] });
+
+const users = await listUsers("company.name");
+users.member[0].company.name; // string
+users.member[0].email; // compile error: not selected
+```
+
+Return the response as it is: its type is settled where the function is called. Inside the function the selection is not known yet, and TypeScript reads the response there as the whole model or the selection. What is read from it at that point, its `member` for instance, keeps that wider type for the callers, who can then no longer read a selected relation. The narrowing also follows the paths as literals: an array typed `PropertyPath<Collection<User, UserIri>>[]`, built at runtime, is read as if every path was selected.
 
 ## Contributing
 

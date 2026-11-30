@@ -1,11 +1,14 @@
 import { ApiError } from "./api-error.ts";
-import fetchBuilder, { type QueryOptions } from "./fetch-builder.ts";
+import fetchBuilder, {
+	type FetchOptions,
+	type QueryOptions,
+} from "./fetch-builder.ts";
 import { isObject, isPlainObject } from "./utils.ts";
 import type { ReplaceBody, WriteBody } from "../types/body.ts";
 import type { Collection, PartialCollection } from "../types/collection.ts";
 import type { AnyIri, IriId } from "../types/iri.ts";
 import type { Item } from "../types/item.ts";
-import type { PropertyPath } from "../types/property-path.ts";
+import type { SelectionPath } from "../types/property-path.ts";
 import type { PropertyValue, Read } from "../types/property-value.ts";
 
 export type GetAllPagesProgress = {
@@ -88,6 +91,12 @@ type Written<EntityIri extends AnyIri, Entity, Options> = [
 	? Item<Read<Entity>, EntityIri>
 	: null;
 
+type ReadOptions<
+	Out extends object,
+	P extends SelectionPath<Out>[],
+	Sorted extends object = Out,
+> = QueryOptions<Out, P, Sorted> & FetchOptions;
+
 export type EntityService<
 	EntityIri extends AnyIri,
 	Entity extends object,
@@ -95,31 +104,32 @@ export type EntityService<
 > = {
 	create: (
 		body: BodyOf<Entity, Options>,
+		options?: FetchOptions,
 	) => Promise<Written<EntityIri, Entity, Options>>;
 	get: {
 		(
 			iriOrId: EntityIri | IriId<EntityIri>,
-			query?: QueryOptions<Item<Entity, EntityIri>, []>,
+			query?: ReadOptions<Item<Entity, EntityIri>, []>,
 		): Promise<Item<Read<Entity>, EntityIri>>;
-		<P extends PropertyPath<Item<Entity, EntityIri>>[]>(
+		<P extends SelectionPath<Item<Entity, EntityIri>>[]>(
 			iriOrId: EntityIri | IriId<EntityIri>,
-			query: QueryOptions<Item<Entity, EntityIri>, P>,
+			query: ReadOptions<Item<Entity, EntityIri>, P>,
 		): Promise<PropertyValue<Item<Entity, EntityIri>, P[number]>>;
 	};
 	getAll: {
 		(
-			query?: QueryOptions<
+			query?: ReadOptions<
 				Listed<EntityIri, Member<Entity, Options>, Options>,
 				[],
 				Collection<Entity | Member<Entity, Options>, EntityIri>
 			>,
 		): Promise<Listed<EntityIri, Read<Member<Entity, Options>>, Options>>;
 		<
-			P extends PropertyPath<
+			P extends SelectionPath<
 				Listed<EntityIri, Member<Entity, Options>, Options>
 			>[],
 		>(
-			query: QueryOptions<
+			query: ReadOptions<
 				Listed<EntityIri, Member<Entity, Options>, Options>,
 				P,
 				Collection<Entity | Member<Entity, Options>, EntityIri>
@@ -142,6 +152,7 @@ export type EntityService<
 		(
 			idOrIri: EntityIri | IriId<EntityIri>,
 			body: PatchBodyOf<Entity, Options>,
+			options?: FetchOptions,
 		): Promise<Written<EntityIri, Entity, Options>>;
 	};
 	replace: {
@@ -155,12 +166,14 @@ export type EntityService<
 		(
 			idOrIri: EntityIri | IriId<EntityIri>,
 			body: ReplaceBodyOf<Entity, Options>,
+			options?: FetchOptions,
 		): Promise<Written<EntityIri, Entity, Options>>;
 	};
 	upsert: (
 		body:
 			| Unsaved<BodyOf<Entity, Options>, EntityIri>
 			| ObjectWithId<PatchBodyOf<Entity, Options>, EntityIri, OwnId<Entity>>,
+		options?: FetchOptions,
 	) => Promise<Written<EntityIri, Entity, Options>>;
 	getAllPages: {
 		(
@@ -168,7 +181,7 @@ export type EntityService<
 		): Promise<Collection<Read<Member<Entity, Options>>, EntityIri>>;
 		(
 			query: Omit<
-				QueryOptions<
+				ReadOptions<
 					Collection<Member<Entity, Options>, EntityIri>,
 					never[],
 					Collection<Entity | Member<Entity, Options>, EntityIri>
@@ -178,7 +191,10 @@ export type EntityService<
 			onProgress?: OnProgress,
 		): Promise<Collection<Read<Member<Entity, Options>>, EntityIri>>;
 	};
-	delete: (idOrIri: EntityIri | IriId<EntityIri>) => Promise<null>;
+	delete: (
+		idOrIri: EntityIri | IriId<EntityIri>,
+		options?: FetchOptions,
+	) => Promise<null>;
 };
 
 const IRI = /^(\/|[a-z][a-z\d+.-]*:\/\/)/i;
@@ -192,6 +208,19 @@ const targetOf = (body: { "@id"?: unknown; id?: unknown }): unknown =>
 	typeof body["@id"] === "string" && GENERATED_ID.test(body["@id"])
 		? body.id
 		: body["@id"] || body.id;
+
+const split = ({
+	pagination,
+	pageIndex,
+	pageSize,
+	sortBy,
+	filters,
+	properties,
+	...options
+}: ReadOptions<object, never[]>) => ({
+	query: { pagination, pageIndex, pageSize, sortBy, filters, properties },
+	options,
+});
 
 const decode = (segment: string) => {
 	try {
@@ -286,25 +315,32 @@ const entityServiceBuilder = <
 		) as T;
 	};
 
-	const create = async (body: EntityBody) =>
+	const create = async (body: EntityBody, options?: FetchOptions) =>
 		fetcher
 			.post<Item<Entity, EntityIri>, EntityBody>(resourcePath)
-			.fetch(toBody(body, true));
+			.fetch(toBody(body, true), options);
 
-	const get = async <P extends PropertyPath<Item<Entity, EntityIri>>[]>(
+	const read = <Out extends object>(
+		url: string,
+		given?: ReadOptions<object, never[]>,
+	) => {
+		const builder = fetcher.get<Out>(url);
+		if (!given) {
+			return builder.fetch();
+		}
+		const { query, options } = split(given);
+		return builder
+			.withQuery(query as QueryOptions<Out, never[]>)
+			.fetch(options);
+	};
+
+	const get = async (
 		iriOrId: EntityIri | IriId<EntityIri>,
-		query?: QueryOptions<Item<Entity, EntityIri>, P>,
-	) => {
-		const builder = fetcher.get<Item<Entity, EntityIri>>(parseIri(iriOrId));
-		return query ? builder.withQuery(query).fetch() : builder.fetch();
-	};
+		query?: ReadOptions<object, never[]>,
+	) => read<Item<Entity, EntityIri>>(parseIri(iriOrId), query);
 
-	const getAll = <P extends PropertyPath<Collection<Entity, EntityIri>>[]>(
-		query?: QueryOptions<Collection<Entity, EntityIri>, P>,
-	) => {
-		const builder = fetcher.get<Collection<Entity, EntityIri>>(resourcePath);
-		return query ? builder.withQuery(query).fetch() : builder.fetch();
-	};
+	const getAll = (query?: ReadOptions<object, never[]>) =>
+		read<Collection<Entity, EntityIri>>(resourcePath, query);
 
 	const update = async (
 		idOrIriOrBody:
@@ -312,6 +348,7 @@ const entityServiceBuilder = <
 			| EntityIri
 			| IriId<EntityIri>,
 		maybeBody?: EntityPatchBody,
+		options?: FetchOptions,
 	): Promise<Item<Entity, EntityIri>> => {
 		const iri =
 			typeof idOrIriOrBody === "object"
@@ -326,7 +363,7 @@ const entityServiceBuilder = <
 				Item<Entity, EntityIri>,
 				EntityPatchBody
 			>(parseIri(iri as EntityIri | IriId<EntityIri>))
-			.fetch(body);
+			.fetch(body, options);
 	};
 
 	const replace = async (
@@ -335,6 +372,7 @@ const entityServiceBuilder = <
 			| EntityIri
 			| IriId<EntityIri>,
 		maybeBody?: EntityReplaceBody,
+		options?: FetchOptions,
 	): Promise<Item<Entity, EntityIri>> => {
 		const iri =
 			typeof idOrIriOrBody === "object"
@@ -350,35 +388,36 @@ const entityServiceBuilder = <
 				Item<Entity, EntityIri>,
 				EntityReplaceBody
 			>(parseIri(iri as EntityIri | IriId<EntityIri>))
-			.fetch(body);
+			.fetch(body, options);
 	};
 
 	const upsert = (
 		body: EntityBody | ObjectWithId<EntityPatchBody, EntityIri, OwnId<Entity>>,
+		options?: FetchOptions,
 	): Promise<Item<Entity, EntityIri>> => {
 		const id = targetOf(body as { "@id"?: unknown; id?: unknown });
 
 		return id == null || id === ""
-			? create(body as EntityBody)
-			: update(body as ObjectWithId<EntityPatchBody, EntityIri, OwnId<Entity>>);
+			? create(body as EntityBody, options)
+			: update(
+					body as ObjectWithId<EntityPatchBody, EntityIri, OwnId<Entity>>,
+					undefined,
+					options,
+				);
 	};
 
 	const getAllPages = async (
-		queryOrOnProgress?:
-			| Omit<
-					QueryOptions<Collection<Entity, EntityIri>, never[]>,
-					"pagination" | "pageIndex"
-			  >
-			| OnProgress,
+		queryOrOnProgress?: ReadOptions<object, never[]> | OnProgress,
 		maybeOnProgress?: OnProgress,
 	): Promise<Collection<Entity, EntityIri>> => {
-		const query =
-			typeof queryOrOnProgress === "function" ? undefined : queryOrOnProgress;
+		const { query, options } = split(
+			typeof queryOrOnProgress === "function" ? {} : (queryOrOnProgress ?? {}),
+		);
 		const onProgress =
 			typeof queryOrOnProgress === "function"
 				? queryOrOnProgress
 				: maybeOnProgress;
-		let pageSize: number | undefined = query?.pageSize ?? 100;
+		let pageSize: number | undefined = query.pageSize ?? 100;
 		const fetchPage = (pageIndex?: number): Promise<Record<string, unknown>> =>
 			fetcher
 				.get<Collection<Entity, EntityIri>>(resourcePath)
@@ -387,11 +426,11 @@ const entityServiceBuilder = <
 					pageSize,
 					...(pageIndex !== undefined && { pageIndex }),
 				} as QueryOptions<Collection<Entity, EntityIri>, never[]>)
-				.fetch();
+				.fetch(options);
 
 		const first = await fetchPage().catch((error: unknown) => {
 			if (
-				query?.pageSize !== undefined ||
+				query.pageSize !== undefined ||
 				!(error instanceof ApiError) ||
 				error.status !== 400
 			) {
@@ -456,7 +495,7 @@ const entityServiceBuilder = <
 			pageData =
 				next === undefined
 					? await fetchPage(page)
-					: await fetcher.get<Record<string, unknown>>(next).fetch();
+					: await fetcher.get<Record<string, unknown>>(next).fetch(options);
 		}
 
 		const collection: Record<string, unknown> = {
@@ -469,8 +508,10 @@ const entityServiceBuilder = <
 		return collection as Collection<Entity, EntityIri>;
 	};
 
-	const del = async (idOrIri: EntityIri | IriId<EntityIri>) =>
-		fetcher.delete(parseIri(idOrIri)).fetch();
+	const del = async (
+		idOrIri: EntityIri | IriId<EntityIri>,
+		options?: FetchOptions,
+	) => fetcher.delete(parseIri(idOrIri)).fetch(options);
 
 	return {
 		create,

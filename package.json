@@ -1,6 +1,6 @@
 {
 	"name": "apiplatform-fetch-builder",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"description": "A TypeScript client for API Platform and Hydra APIs: typed fetch requests with pagination, sorting, filtering and property selection, and typed CRUD services.",
 	"type": "module",
 	"repository": {
@@ -27,7 +27,7 @@
 	"main": "./index.js",
 	"types": "./index.d.ts",
 	"bin": {
-		"apiplatform-fetch-builder": "./cli/main.js"
+		"apiplatform-fetch-builder": "cli/main.js"
 	},
 	"exports": {
 		".": {

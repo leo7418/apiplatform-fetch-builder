@@ -1,10 +1,11 @@
-import type { GetIri } from "./iri.ts";
+import type { AnyIri, GetIri } from "./iri.ts";
 import type { Embedded, Item } from "./item.ts";
-import type { PropertyPath } from "./property-path.ts";
+import type { SelectionPath } from "./property-path.ts";
 import type {
 	Collection,
 	PartialCollection,
 	SafeGetCollectionItem,
+	WithoutContext,
 } from "./collection.ts";
 import type {
 	Head,
@@ -34,10 +35,15 @@ type ItemOrIri<T, Ancestors> =
 		? T
 		: [GetIri<T>] extends [never]
 			? T | BackReference<OwnIri<T>, Ancestors>
-			: [NonEmptyObject<T>] extends [never]
+			: [Exclude<Extract<T, object>, Leaf>] extends [never]
 				? Exclude<T, object>
 				:
-						| Embedded<NonEmptyObject<T>, GetIri<T>>
+						| Embedded<
+								[NonEmptyObject<T>] extends [never]
+									? object
+									: NonEmptyObject<T>,
+								GetIri<T>
+						  >
 						| Exclude<T, object | GetIri<T>>
 						| BackReference<GetIri<T>, Ancestors>;
 
@@ -64,6 +70,36 @@ type Whole<T> =
 
 type RelationIri<T> = GetIri<T extends readonly (infer U)[] ? U : T>;
 
+type Heads<T, K extends string> =
+	string extends Head<K>
+		? string extends keyof T
+			? Head<K>
+			: K extends unknown
+				? string extends Head<K>
+					? never
+					: Head<K>
+				: never
+		: Head<K>;
+
+type PickedProperties<
+	T,
+	Names extends keyof T,
+	K extends string,
+	Ancestors,
+	Parent,
+	Self,
+> = {
+	[P in Names]: [Tail<Extract<K, `${P & string}.${string}`>>] extends [never]
+		? Whole<T[P]>
+		: DeepPick<
+				T[P],
+				Tail<Extract<K, `${P & string}.${string}`>>,
+				Ancestors | Parent,
+				T extends { "@id": infer I } ? I : Self,
+				RelationIri<T[P]>
+			>;
+};
+
 type DeepPick<
 	T,
 	K extends string,
@@ -76,19 +112,15 @@ type DeepPick<
 		: T extends readonly (infer DT)[]
 			? DeepPick<DT, K, Ancestors, Parent, Self>[]
 			: T extends object
-				? Pick<T, Extract<keyof T, "@id" | "@type">> & {
-						[P in Head<K> & keyof Omit<T, "@id" | "@type" | "@context">]: [
-							Tail<Extract<K, `${P}.${string}`>>,
-						] extends [never]
-							? Whole<T[P & keyof T]>
-							: DeepPick<
-									T[P & keyof T],
-									Tail<Extract<K, `${P}.${string}`>>,
-									Ancestors | Parent,
-									T extends { "@id": infer I } ? I : Self,
-									RelationIri<T[P & keyof T]>
-								>;
-					}
+				? Pick<T, Extract<keyof T, "@id" | "@type">> &
+						PickedProperties<
+							T,
+							Heads<T, K> & Exclude<keyof T, "@id" | "@type" | "@context">,
+							K,
+							Ancestors,
+							Parent,
+							Self
+						>
 				: T,
 	Ancestors
 >;
@@ -113,12 +145,19 @@ type SafeRoot<T> = T extends readonly (infer U)[]
 	? U
 	: SafeGetCollectionItem<T>;
 
-type Selected<Root, P extends string> = Root extends unknown
+type Picked<Root, P extends string> = Root extends unknown
 	? SecureType<UnionToIntersection<DeepPick<Root, P>>, object>
 	: never;
 
-export type PropertyValue<T extends object, P extends PropertyPath<T>> = [
+export type PropertyValue<T extends object, P extends SelectionPath<T>> = [
 	P,
 ] extends [never]
 	? T
-	: Simplify<KeepHydra<T, Selected<SafeRoot<T>, P>>>;
+	: Simplify<KeepHydra<T, Picked<SafeRoot<T>, P>>>;
+
+/** A resource with the selected properties only, as a collection or a relation carries it. */
+export type Selected<
+	T extends object,
+	I extends AnyIri,
+	P extends SelectionPath<Embedded<T, I>>,
+> = WithoutContext<PropertyValue<Embedded<T, I>, P>>;

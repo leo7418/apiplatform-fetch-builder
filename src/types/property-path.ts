@@ -34,3 +34,27 @@ export type PropertyPath<T> = SecureType<
 	Simplify<NestedPathOf<SafeRoot<T>>>,
 	string
 >;
+
+type IsNested<T> =
+	IsAny<T> extends true
+		? false
+		: T extends Leaf
+			? false
+			: T extends readonly (infer U)[]
+				? IsNested<U>
+				: T extends object
+					? true
+					: false;
+
+type LongerPathOf<T> = T extends object
+	? {
+			[K in keyof SafeGetItem<T> & string]-?: true extends IsNested<
+				SafeGetItem<T>[K]
+			>
+				? `${K}.${string}.${string}.${string}.${string}` & Record<never, never>
+				: never;
+		}[keyof SafeGetItem<T> & string]
+	: never;
+
+/** A path that `properties` takes: one of `PropertyPath`, or a longer one under a property that holds an object. */
+export type SelectionPath<T> = PropertyPath<T> | LongerPathOf<SafeRoot<T>>;

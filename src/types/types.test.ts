@@ -9,8 +9,8 @@ import type { ReplaceBody, WriteBody } from "./body.ts";
 import type { Collection, PartialCollection } from "./collection.ts";
 import type { AbsoluteIri, AnyIri, GetIri, Iri, IriId } from "./iri.ts";
 import type { Embedded, Item } from "./item.ts";
-import type { PropertyPath } from "./property-path.ts";
-import type { PropertyValue, Read } from "./property-value.ts";
+import type { PropertyPath, SelectionPath } from "./property-path.ts";
+import type { PropertyValue, Read, Selected } from "./property-value.ts";
 
 type Equal<A, B> =
 	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -1203,6 +1203,26 @@ describe("types", () => {
 			.withBody({ name: "Alice" })
 			// @ts-expect-error the body was already given
 			.fetch({ name: "Bob" }, {});
+
+		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		await users.get(1, { headers, properties: ["name"] });
+		await users.update(1, { name: "Alice" }, { headers });
+		await users.upsert({ "@id": "/api/users/1", name: "Alice" }, { headers });
+		await users.update(1, {
+			// @ts-expect-error a mistake in a body is reported on its property
+			nmae: "Alice",
+		});
+		await users.replace(1, {
+			name: "Alice",
+			email: "alice@example.com",
+			company: "/api/companies/acme",
+			// @ts-expect-error on the value of a property too
+			tags: "admin",
+		});
+		// @ts-expect-error an item sent as it is takes its options through upsert
+		await users.update({ "@id": "/api/users/1", name: "Alice" }, { headers });
+		// @ts-expect-error an unknown option is refused
+		await users.delete(1, { header: headers });
 	});
 
 	test("a date filter should take its dates in a record", async () => {
@@ -1325,5 +1345,286 @@ describe("types", () => {
 			"https://example.com/api/users/1",
 			"https://example.com/api/companies/acme",
 		]);
+	});
+
+	test("selected properties should stay optional and read-only", () => {
+		type Article = {
+			readonly id: number;
+			title: string;
+			summary?: string | null;
+			readonly createdAt: string;
+			author?: User | UserIri;
+			settings: { locale: string; theme?: string; readonly hash: string };
+			options: { format: string; [key: string]: unknown };
+		};
+		type Picked = PropertyValue<
+			Collection<Article, Iri<"api/articles">>,
+			| "title"
+			| "summary"
+			| "createdAt"
+			| "author.name"
+			| "settings.theme"
+			| "settings.hash"
+			| "options.format"
+			| "options.other"
+		>["member"][number];
+		const article: Picked = {
+			"@id": "/api/articles/1",
+			"@type": "Article",
+			title: "Hello",
+			createdAt: "2020-01-01",
+			settings: { hash: "abc" },
+			options: { format: "html", other: 1 },
+		};
+		// @ts-expect-error a read-only property stays read-only
+		article.createdAt = "2021-01-01";
+		// @ts-expect-error in a nested object too
+		article.settings.hash = "def";
+		article.title = "Bye";
+
+		const checks: [
+			Equal<Picked["summary"], string | null | undefined>,
+			Equal<NonNullable<Picked["author"]>["name"], string>,
+			Equal<Picked["settings"], { theme?: string; readonly hash: string }>,
+			Equal<Picked["options"], { format: string; other: unknown }>,
+		] = [true, true, true, true];
+
+		assert.equal(article.title, "Bye");
+		assert.ok(checks.every(Boolean));
+	});
+
+	test("a function generic over a selection should give its callers what they selected", async () => {
+		respond({
+			member: [
+				{
+					"@id": "/api/users/1",
+					"@type": "User",
+					name: "Alice",
+					email: "alice@example.com",
+					company: {
+						"@id": "/api/companies/acme",
+						"@type": "Company",
+						name: "Acme",
+					},
+				},
+			],
+			totalItems: 1,
+		});
+		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const named = <P extends SelectionPath<Users>[]>(...properties: P) =>
+			api
+				.get<Users>("/users")
+				.withQuery({ properties: ["name", ...properties] })
+				.fetch();
+		const listed = <P extends SelectionPath<Users>[]>(properties: P) =>
+			users.getAll({ properties });
+		const unsorted = <T extends object>(url: string): Promise<T> =>
+			api.get<T>(url).withQuery({ pagination: false }).fetch();
+
+		const [first] = (await named("company.name")).member;
+		const [second] = (await listed(["company.name"])).member;
+		const [whole] = (await listed([])).member;
+		const page = await unsorted<Users>("/users");
+		const names: string[] = [
+			first.name,
+			first.company.name,
+			second.company.name,
+			whole.email,
+			page.member[0].email,
+		];
+		const checks: [
+			Equal<keyof typeof first, "@id" | "@type" | "name" | "company">,
+			Equal<keyof typeof second, "@id" | "@type" | "company">,
+			Equal<typeof whole, Users["member"][number]>,
+		] = [true, true, true];
+
+		assert.deepEqual(names, [
+			"Alice",
+			"Acme",
+			"Acme",
+			"alice@example.com",
+			"alice@example.com",
+		]);
+		assert.ok(checks.every(Boolean));
+		// @ts-expect-error email was not selected
+		assert.equal(first.email, "alice@example.com");
+		// @ts-expect-error name was not selected
+		assert.equal(second.name, "Alice");
+	});
+
+	test("a path of more than four segments should be accepted and narrow the response", async () => {
+		type Galaxy = { name: string; age: number };
+		type Star = { name: string; galaxy: Galaxy };
+		type Planet = { name: string; star: Star };
+		type Region = { label: string; planet: Planet };
+		type Office = { city: string; country: { code: string; region: Region } };
+		const paths: SelectionPath<Office>[] = [
+			"country.region.planet.name",
+			"country.region.planet.star.name",
+			"country.region.planet.star.galaxy.name",
+			// @ts-expect-error unknown fourth segment
+			"country.region.planet.size",
+			// @ts-expect-error unknown first segment
+			"county.region.planet.star.name",
+			// @ts-expect-error a scalar has nothing below it
+			"city.region.planet.star.name",
+		];
+		const listed: PropertyPath<Office>[] = [
+			"country.region.planet.name",
+			// @ts-expect-error the listed paths stop at four segments
+			"country.region.planet.star.name",
+		];
+		const flat: SelectionPath<{ name: string; size: number }>[] = [
+			"name",
+			// @ts-expect-error a model without nested object has no longer path
+			"name.region.planet.star.name",
+		];
+		const urls: string[] = [];
+		global.fetch = async (input) => {
+			urls.push(new URL(input.toString()).search);
+			return new Response(
+				JSON.stringify({
+					city: "Paris",
+					country: {
+						region: { planet: { star: { galaxy: { name: "Milky Way" } } } },
+					},
+				}),
+				{ status: 200 },
+			);
+		};
+
+		const office = await api
+			.get<Item<Office, Iri<"api/offices">>>("/offices/1")
+			.withQuery({
+				properties: ["city", "country.region.planet.star.galaxy.name"],
+				sortBy: [{ id: "country.region.planet.star.name", desc: false }],
+			})
+			.fetch();
+		const galaxy: string = office.country.region.planet.star.galaxy.name;
+
+		assert.equal(paths.length + listed.length + flat.length, 10);
+		assert.deepEqual(
+			[office.city, galaxy, urls.map(decodeURIComponent)],
+			[
+				"Paris",
+				"Milky Way",
+				[
+					"?order[country.region.planet.star.name]=ASC&properties[]=city&properties[country][region][planet][star][galaxy][]=name",
+				],
+			],
+		);
+		// @ts-expect-error age was not selected
+		assert.equal(office.country.region.planet.star.galaxy.age, undefined);
+		// @ts-expect-error nor the name of the star
+		assert.equal(office.country.region.planet.star.name, undefined);
+	});
+
+	test("a longer path that matches nothing should leave the relation embedded without its properties", () => {
+		type Country = { code: string; region: { label: string } };
+		type Address = { city: string; country: Country };
+		type Firm = { name: string; address: Address };
+		type FirmIri = Iri<"api/firms">;
+		type Clerk = { name: string; firm: Firm | FirmIri; desk: Address };
+		type Picked = PropertyValue<
+			Item<Clerk, Iri<"api/clerks">>,
+			"firm.adress.country.region.label" | "desk.contry.region.label.size"
+		>;
+
+		const checks: [
+			Equal<Picked["firm"], { "@id": FirmIri; "@type": string | string[] }>,
+			Equal<keyof Picked["desk"], never>,
+		] = [true, true];
+
+		assert.ok(checks.every(Boolean));
+	});
+
+	test("a segment known at runtime should select under a record only", () => {
+		type Firm = { name: string; city: { mayor: { party: { label: string } } } };
+		type FirmIri = Iri<"api/firms">;
+		type Shop = {
+			options: { format: string; [key: string]: unknown };
+			partners: Record<string, Company | CompanyIri>;
+			labels: Record<string, { title: string; body: string }>;
+			firm: Firm | FirmIri;
+		};
+		type Picked<P extends SelectionPath<Item<Shop, Iri<"api/shops">>>> =
+			PropertyValue<Item<Shop, Iri<"api/shops">>, P>;
+
+		const checks: [
+			Equal<Picked<`options.${string}`>["options"], { [x: string]: unknown }>,
+			Equal<
+				Picked<`partners.${string}`>["partners"],
+				{ [x: string]: CompanyIri }
+			>,
+			Equal<
+				Picked<`labels.${string}.title`>["labels"],
+				{ [x: string]: { title: string } }
+			>,
+			Equal<
+				Picked<`firm.${string}.mayor.party.label`>["firm"],
+				{ "@id": FirmIri; "@type": string | string[] }
+			>,
+		] = [true, true, true, true];
+
+		assert.ok(checks.every(Boolean));
+	});
+
+	test("Selected should name a resource reduced to some properties", async () => {
+		type UserLabel = Selected<User, UserIri, "name" | "company.name">;
+		type Row<
+			T extends object,
+			I extends AnyIri,
+			P extends SelectionPath<Embedded<T, I>>,
+		> = Selected<T, I, P>;
+		const labelOf = (user: UserLabel) => `${user.name} (${user.company.name})`;
+		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const user = {
+			"@id": "/api/users/1",
+			"@type": "User",
+			name: "Alice",
+			company: {
+				"@id": "/api/companies/acme",
+				"@type": "Company",
+				name: "Acme",
+			},
+		};
+
+		respond({ ...user, "@context": "/api/contexts/User" });
+		const one = await users.get(1, { properties: ["name", "company.name"] });
+		respond({ ...user, company: undefined });
+		const short = await users.get(1, { properties: ["name"] });
+		respond({ member: [user], totalItems: 1 });
+		const page = await users.getAll({
+			properties: ["name", "email", "company.name"],
+		});
+		const checks: [
+			Equal<
+				UserLabel,
+				{
+					"@id": UserIri;
+					"@type": string | string[];
+					name: string;
+					company: {
+						"@id": CompanyIri;
+						"@type": string | string[];
+						name: string;
+					};
+				}
+			>,
+			Equal<Selected<User, UserIri, never>, Embedded<User, UserIri>>,
+			Equal<Selected<Item<User, UserIri>, UserIri, "name">["name"], string>,
+			"@context" extends keyof Selected<Item<User, UserIri>, UserIri, "name">
+				? false
+				: true,
+			Equal<Row<User, UserIri, "name">, Selected<User, UserIri, "name">>,
+		] = [true, true, true, true, true];
+
+		assert.deepEqual(
+			[labelOf(one), ...page.member.map(labelOf)],
+			["Alice (Acme)", "Alice (Acme)"],
+		);
+		assert.ok(checks.every(Boolean));
+		// @ts-expect-error a response without the company does not fit
+		assert.throws(() => labelOf(short), TypeError);
 	});
 });
