@@ -41,12 +41,42 @@ export type Task = {
 	assignee?: Embedded<User, UserIri> | UserIri;
 };
 
-export const api = fetchBuilder(API_URL);
-export const users = entityServiceBuilder<UserIri, User>(api, "/users");
-export type TaskList = { readonly id: number; title: string; status: string };
+export type UserFilters = {
+	name?: string;
+	company?: string | string[];
+	exists?: { company?: boolean };
+	id?: {
+		between?: string;
+		gt?: string;
+		gte?: string;
+		lt?: string;
+		lte?: string;
+	};
+};
+export type UserSort = "name";
 
-export const tasks = entityServiceBuilder<
-	TaskIri,
-	Task,
-	{ collection: TaskList }
->(api, "/tasks");
+export type UserResource = {
+	iri: UserIri;
+	model: User;
+	filters: UserFilters;
+	sortBy: UserSort;
+};
+
+export const api = fetchBuilder(API_URL);
+export const users = entityServiceBuilder<UserResource>(api, "/users");
+export const companies = entityServiceBuilder<{
+	iri: CompanyIri;
+	model: Company;
+	children: { users: UserResource };
+}>(api, "/companies");
+export type TaskList = { readonly id: number; title: string; status: string };
+export type TaskFilters = { status?: string | string[] };
+export type TaskSort = "title";
+
+export const tasks = entityServiceBuilder<{
+	iri: TaskIri;
+	model: Task;
+	collection: TaskList;
+	filters: TaskFilters;
+	sortBy: TaskSort;
+}>(api, "/tasks");

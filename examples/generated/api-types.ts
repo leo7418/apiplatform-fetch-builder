@@ -2,15 +2,27 @@
 
 import type { Iri } from "apiplatform-fetch-builder";
 
-// As a service: entityServiceBuilder<CompanyIri, Company>(api, "/api/companies")
 export type CompanyIri = Iri<"api/companies">;
 export type Company = {
 	readonly id: number;
 	name: string;
 	users: (User | UserIri)[];
 };
+/** Filters of GET /api/companies, GET /api/admin/companies. */
+export type CompanyFilters = {};
+/** Sorting of GET /api/companies, GET /api/admin/companies. */
+export type CompanySort = never;
+// As a service: entityServiceBuilder<CompanyResource>(api, "/api/companies")
+export type CompanyResource = {
+	iri: CompanyIri;
+	model: Company;
+	filters: CompanyFilters;
+	sortBy: CompanySort;
+	children: {
+		users: UserResource;
+	};
+};
 
-// As a service: entityServiceBuilder<TaskIri, Task, { collection: TaskList }>(api, "/api/tasks")
 export type TaskIri = Iri<"api/tasks">;
 export type Task = {
 	readonly id: number;
@@ -25,12 +37,47 @@ export type TaskList = {
 	title: string;
 	status: string;
 };
+export type TaskFilters = {
+	status?: string | string[];
+};
+export type TaskSort = "title";
+// As a service: entityServiceBuilder<TaskResource>(api, "/api/tasks")
+export type TaskResource = {
+	iri: TaskIri;
+	model: Task;
+	collection: TaskList;
+	filters: TaskFilters;
+	sortBy: TaskSort;
+};
 
-// As a service: entityServiceBuilder<UserIri, User>(api, "/api/users")
 export type UserIri = Iri<"api/users">;
 export type User = {
 	readonly id: number;
 	name: string;
 	email: string;
 	company?: Company | CompanyIri;
+};
+/** Filters of GET /api/users, GET /api/companies/{companyId}/users. */
+export type UserFilters = {
+	name?: string;
+	company?: string | string[];
+	exists?: {
+		company?: boolean;
+	};
+	id?: {
+		between?: string;
+		gt?: string;
+		gte?: string;
+		lt?: string;
+		lte?: string;
+	};
+};
+/** Sorting of GET /api/users, GET /api/companies/{companyId}/users. */
+export type UserSort = "name";
+// As a service: entityServiceBuilder<UserResource>(api, "/api/users")
+export type UserResource = {
+	iri: UserIri;
+	model: User;
+	filters: UserFilters;
+	sortBy: UserSort;
 };

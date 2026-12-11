@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 
 import type { Collection, GetAllPagesProgress } from "../../src/index.ts";
 
-import { api, hydraPrefix, tasks, unprefixed, users } from "./api.ts";
+import {
+	api,
+	companies,
+	hydraPrefix,
+	tasks,
+	unprefixed,
+	users,
+} from "./api.ts";
 import type { CompanyIri, User, UserIri } from "./api.ts";
 
 const names = (members: { name: string }[]) => members.map(({ name }) => name);
@@ -47,6 +54,32 @@ describe("reading a collection", () => {
 		);
 
 		assert.equal(page.totalItems, 8);
+	});
+
+	test("should filter and sort by the names the documentation lists", async () => {
+		const page = unprefixed(
+			await users.getAll({
+				filters: [
+					{ id: "exists", value: { company: true } },
+					{ id: "id", value: { gt: 3, lte: "7" } },
+				],
+				sortBy: [{ id: "name", desc: true }],
+			}),
+		);
+		const byStatus = unprefixed(
+			await tasks.getAll({
+				filters: { status: ["no such status"] },
+				sortBy: [{ id: "title", desc: false }],
+			}),
+		);
+
+		assert.deepEqual(names(page.member), [
+			"User 07",
+			"User 06",
+			"User 05",
+			"User 04",
+		]);
+		assert.equal(byStatus.totalItems, 0);
 	});
 
 	test("should list a collection in the serialization of its own", async () => {
@@ -204,6 +237,47 @@ describe("reading every page", () => {
 
 		assert.equal("hydra:member" in all, hydraPrefix);
 		assert.equal("member" in all, !hydraPrefix);
+	});
+
+	test("should read a collection under another resource", async () => {
+		const from = "/companies/1/users";
+		const page = unprefixed(
+			await users.getAll({
+				from,
+				pageSize: 2,
+				sortBy: [{ id: "name", desc: true }],
+				properties: ["name"],
+			}),
+		);
+		const all = unprefixed(await users.getAllPages({ from, pageSize: 2 }));
+
+		assert.equal(page.totalItems, 5);
+		assert.deepEqual(names(page.member), ["User 05", "User 04"]);
+		assert.deepEqual(names(all.member), [
+			"User 01",
+			"User 02",
+			"User 03",
+			"User 04",
+			"User 05",
+		]);
+		assert.equal(all.member[0]["@id"], "/api/users/1");
+	});
+
+	test("should read a collection from the service of the resource it is under", async () => {
+		const employees = companies.sub(2, "users");
+		const page = unprefixed(
+			await employees.getAll({
+				filters: { name: "User 0" },
+				sortBy: [{ id: "name", desc: true }],
+				properties: ["name"],
+			}),
+		);
+		const all = unprefixed(
+			await companies.sub("/api/companies/2", "users").getAllPages(),
+		);
+
+		assert.deepEqual(names(page.member), ["User 08", "User 07", "User 06"]);
+		assert.equal(all.member.length, 3);
 	});
 
 	test("getAllPages: should keep the sorting and the filters on every page", async () => {

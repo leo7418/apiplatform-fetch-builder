@@ -8,7 +8,7 @@ import type { ReplaceBody, WriteBody } from "../types/body.ts";
 import type { Collection, PartialCollection } from "../types/collection.ts";
 import type { AnyIri, IriId } from "../types/iri.ts";
 import type { Item } from "../types/item.ts";
-import type { SelectionPath } from "../types/property-path.ts";
+import type { SelectionPath, SortPath } from "../types/property-path.ts";
 import type { PropertyValue, Read } from "../types/property-value.ts";
 
 export type GetAllPagesProgress = {
@@ -43,7 +43,11 @@ type Unsaved<T, I extends AnyIri> = WithoutId<T> & {
 	id?: IriId<I> | null | "" | undefined;
 };
 
-export type EntityServiceOptions = {
+/** A resource as a service reads and writes it: its IRI type, its model, and what its routes take and return. */
+export type EntityResource = {
+	iri: AnyIri;
+	/** Model of an item of the resource. */
+	model: object;
 	/** `"partial"` when the resource uses partial pagination, which has no total. */
 	pagination?: "partial";
 	/** `false` when the write operations of the resource return no content. */
@@ -52,12 +56,29 @@ export type EntityServiceOptions = {
 	body?: object;
 	/** Model of the members of the collection, when the API serializes them differently from an item. */
 	collection?: object;
+	/** Filters of the collection by name, such as a generated `UserFilters`; `getAll` and `getAllPages` then refuse any other. */
+	filters?: object;
+	/** Names the collection is sorted by, such as a generated `UserSort`, or `never` for none; `getAll` and `getAllPages` then refuse any other. */
+	sortBy?: string;
+	/** Resources read under an item of this one, by the segment that follows its IRI: `employees` for `/companies/1/employees`. */
+	children?: { [segment: string]: EntityResource };
+};
+
+/** The resource of a service built without a type argument: any body, any filter, any segment under an item. */
+export type AnyResource = {
+	iri: AnyIri;
+	model: object;
+	children: { [segment: string]: AnyResource };
 };
 
 type Option<
 	Options,
-	Key extends keyof EntityServiceOptions,
+	Key extends keyof EntityResource,
 > = Key extends keyof Options ? Exclude<Options[Key], undefined> : never;
+
+type Children<Options> = Options extends { children?: infer Listed }
+	? Exclude<Listed, undefined>
+	: Record<never, never>;
 
 type BodyOf<Entity, Options> = [Option<Options, "body">] extends [never]
 	? WriteBody<Entity>
@@ -97,11 +118,32 @@ type ReadOptions<
 	Sorted extends object = Out,
 > = QueryOptions<Out, P, Sorted> & FetchOptions;
 
-export type EntityService<
-	EntityIri extends AnyIri,
-	Entity extends object,
-	Options extends EntityServiceOptions = object,
-> = {
+type ListOptions<
+	Out extends object,
+	P extends SelectionPath<Out>[],
+	Sorted extends object,
+	Options,
+> = QueryOptions<
+	Out,
+	P,
+	Sorted,
+	Extract<Option<Options, "filters">, object>,
+	"sortBy" extends keyof Options
+		? Extract<Exclude<Options["sortBy"], undefined>, string>
+		: SortPath<Sorted>
+> &
+	FetchOptions & {
+		/** Path of the collection, when it is read on another route than the one of the service, such as a sub-resource. */
+		from?: string | undefined;
+	};
+
+export type EntityService<Resource extends EntityResource> = Methods<
+	Resource["iri"],
+	Resource["model"],
+	Resource
+>;
+
+type Methods<EntityIri extends AnyIri, Entity extends object, Options> = {
 	create: (
 		body: BodyOf<Entity, Options>,
 		options?: FetchOptions,
@@ -118,10 +160,11 @@ export type EntityService<
 	};
 	getAll: {
 		(
-			query?: ReadOptions<
+			query?: ListOptions<
 				Listed<EntityIri, Member<Entity, Options>, Options>,
 				[],
-				Collection<Entity | Member<Entity, Options>, EntityIri>
+				Collection<Entity | Member<Entity, Options>, EntityIri>,
+				Options
 			>,
 		): Promise<Listed<EntityIri, Read<Member<Entity, Options>>, Options>>;
 		<
@@ -129,10 +172,11 @@ export type EntityService<
 				Listed<EntityIri, Member<Entity, Options>, Options>
 			>[],
 		>(
-			query: ReadOptions<
+			query: ListOptions<
 				Listed<EntityIri, Member<Entity, Options>, Options>,
 				P,
-				Collection<Entity | Member<Entity, Options>, EntityIri>
+				Collection<Entity | Member<Entity, Options>, EntityIri>,
+				Options
 			>,
 		): Promise<
 			PropertyValue<
@@ -175,26 +219,29 @@ export type EntityService<
 			| ObjectWithId<PatchBodyOf<Entity, Options>, EntityIri, OwnId<Entity>>,
 		options?: FetchOptions,
 	) => Promise<Written<EntityIri, Entity, Options>>;
-	getAllPages: {
-		(
-			onProgress?: OnProgress,
-		): Promise<Collection<Read<Member<Entity, Options>>, EntityIri>>;
-		(
-			query: Omit<
-				ReadOptions<
-					Collection<Member<Entity, Options>, EntityIri>,
-					never[],
-					Collection<Entity | Member<Entity, Options>, EntityIri>
-				>,
-				"pagination" | "pageIndex"
-			>,
-			onProgress?: OnProgress,
-		): Promise<Collection<Read<Member<Entity, Options>>, EntityIri>>;
-	};
+	getAllPages: (
+		queryOrOnProgress?:
+			| Omit<
+					ListOptions<
+						Collection<Member<Entity, Options>, EntityIri>,
+						never[],
+						Collection<Entity | Member<Entity, Options>, EntityIri>,
+						Options
+					>,
+					"pagination" | "pageIndex"
+			  >
+			| OnProgress,
+		onProgress?: OnProgress,
+	) => Promise<Collection<Read<Member<Entity, Options>>, EntityIri>>;
 	delete: (
 		idOrIri: EntityIri | IriId<EntityIri>,
 		options?: FetchOptions,
 	) => Promise<null>;
+	/** Service of a resource read under an item of this one: `companies.sub(1, "employees")` works on `/companies/1/employees`. */
+	sub: <Segment extends keyof Children<Options> & string>(
+		parent: EntityIri | IriId<EntityIri>,
+		segment: Segment,
+	) => EntityService<Extract<Children<Options>[Segment], EntityResource>>;
 };
 
 const IRI = /^(\/|[a-z][a-z\d+.-]*:\/\/)/i;
@@ -210,6 +257,7 @@ const targetOf = (body: { "@id"?: unknown; id?: unknown }): unknown =>
 		: body["@id"] || body.id;
 
 const split = ({
+	from,
 	pagination,
 	pageIndex,
 	pageSize,
@@ -217,7 +265,8 @@ const split = ({
 	filters,
 	properties,
 	...options
-}: ReadOptions<object, never[]>) => ({
+}: ListOptions<object, never[], object, object>) => ({
+	from,
 	query: { pagination, pageIndex, pageSize, sortBy, filters, properties },
 	options,
 });
@@ -257,11 +306,7 @@ const toIris = (value: unknown): unknown => {
 	);
 };
 
-const entityServiceBuilder = <
-	EntityIri extends AnyIri,
-	Entity extends object,
-	Options extends EntityServiceOptions = object,
->(
+const entityServiceBuilder = <Resource extends EntityResource = AnyResource>(
 	fetchOptions:
 		| string
 		| {
@@ -270,7 +315,10 @@ const entityServiceBuilder = <
 		  }
 		| ReturnType<typeof fetchBuilder>,
 	entityPath: string,
-): EntityService<EntityIri, Entity, Options> => {
+): EntityService<Resource> => {
+	type EntityIri = Resource["iri"];
+	type Entity = Resource["model"];
+	type Options = Resource;
 	type EntityBody = BodyOf<Entity, Options>;
 	type EntityPatchBody = PatchBodyOf<Entity, Options>;
 	type EntityReplaceBody = ReplaceBodyOf<Entity, Options>;
@@ -322,7 +370,7 @@ const entityServiceBuilder = <
 
 	const read = <Out extends object>(
 		url: string,
-		given?: ReadOptions<object, never[]>,
+		given?: ListOptions<object, never[], object, object>,
 	) => {
 		const builder = fetcher.get<Out>(url);
 		if (!given) {
@@ -339,8 +387,8 @@ const entityServiceBuilder = <
 		query?: ReadOptions<object, never[]>,
 	) => read<Item<Entity, EntityIri>>(parseIri(iriOrId), query);
 
-	const getAll = (query?: ReadOptions<object, never[]>) =>
-		read<Collection<Entity, EntityIri>>(resourcePath, query);
+	const getAll = (query?: ListOptions<object, never[], object, object>) =>
+		read<Collection<Entity, EntityIri>>(query?.from || resourcePath, query);
 
 	const update = async (
 		idOrIriOrBody:
@@ -407,12 +455,15 @@ const entityServiceBuilder = <
 	};
 
 	const getAllPages = async (
-		queryOrOnProgress?: ReadOptions<object, never[]> | OnProgress,
+		queryOrOnProgress?:
+			| ListOptions<object, never[], object, object>
+			| OnProgress,
 		maybeOnProgress?: OnProgress,
 	): Promise<Collection<Entity, EntityIri>> => {
-		const { query, options } = split(
+		const { from, query, options } = split(
 			typeof queryOrOnProgress === "function" ? {} : (queryOrOnProgress ?? {}),
 		);
+		const path = from || resourcePath;
 		const onProgress =
 			typeof queryOrOnProgress === "function"
 				? queryOrOnProgress
@@ -420,7 +471,7 @@ const entityServiceBuilder = <
 		let pageSize: number | undefined = query.pageSize ?? 100;
 		const fetchPage = (pageIndex?: number): Promise<Record<string, unknown>> =>
 			fetcher
-				.get<Collection<Entity, EntityIri>>(resourcePath)
+				.get<Collection<Entity, EntityIri>>(path)
 				.withQuery({
 					...query,
 					pageSize,
@@ -443,7 +494,7 @@ const entityServiceBuilder = <
 		const membersOf = (pageData: Record<string, unknown>): unknown[] => {
 			const pageMembers = isObject(pageData) && pageData[`${prefix}member`];
 			if (!Array.isArray(pageMembers)) {
-				throw new TypeError(`"${resourcePath}" did not return a collection`);
+				throw new TypeError(`"${path}" did not return a collection`);
 			}
 			return pageMembers;
 		};
@@ -513,6 +564,11 @@ const entityServiceBuilder = <
 		options?: FetchOptions,
 	) => fetcher.delete(parseIri(idOrIri)).fetch(options);
 
+	const sub = (
+		parent: EntityIri | IriId<EntityIri>,
+		segment: string,
+	): unknown => entityServiceBuilder(fetcher, `${parseIri(parent)}/${segment}`);
+
 	return {
 		create,
 		get,
@@ -522,7 +578,8 @@ const entityServiceBuilder = <
 		replace,
 		upsert,
 		delete: del,
-	} as EntityService<EntityIri, Entity, Options>;
+		sub,
+	} as EntityService<Resource>;
 };
 
 export default entityServiceBuilder;

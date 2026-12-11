@@ -230,7 +230,7 @@ const run = async (given: string[]) => {
 		configFile ? await readConfig(configFile) : {},
 	);
 	const count = (text: string) =>
-		text.match(/^\/\/ As a service: /gm)?.length ?? 0;
+		text.match(/^export type \S+Iri =\s*(?:\| )?\w*Iri</gm)?.length ?? 0;
 	const resources = count(generated);
 	const documented =
 		resources ||
