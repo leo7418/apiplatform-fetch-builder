@@ -525,6 +525,65 @@ describe("generate command", () => {
 		assert.match(stdout, /written: 0 resources/);
 	});
 
+	test("should not count a skipped resource whose IRI type is kept", async () => {
+		const folder = await mkdtemp(join(tmpdir(), "generate-"));
+		const input = join(folder, "openapi.json");
+		const config = join(folder, "config.json");
+		await writeFile(
+			input,
+			JSON.stringify({
+				paths: {
+					...openApi.paths,
+					"/teams/{id}": {
+						get: {
+							responses: {
+								"200": {
+									content: {
+										"application/ld+json": {
+											schema: { $ref: "#/components/schemas/Team.jsonld" },
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				components: {
+					schemas: {
+						...openApi.components.schemas,
+						"Team.jsonld": {
+							type: "object",
+							properties: { lead: { type: "string" } },
+						},
+					},
+				},
+			}),
+		);
+		await writeFile(
+			config,
+			JSON.stringify({
+				rename: { TeamIri: "TeamId" },
+				types: { "Team.lead": "UserIri" },
+				skip: ["User"],
+			}),
+		);
+
+		const { failed, stdout } = await run(
+			"generate",
+			input,
+			folder,
+			"--config",
+			config,
+		);
+
+		assert.equal(failed, false);
+		assert.match(stdout, /written: 1 resources/);
+		assert.match(
+			await readFile(join(folder, "api-types.ts"), "utf8"),
+			/\n\nexport type UserIri = Iri<"users", string \| number>;\n$/,
+		);
+	});
+
 	test("should fail in one line when the input holds no resource", async () => {
 		const folder = await mkdtemp(join(tmpdir(), "generate-"));
 		const input = join(folder, "empty.json");

@@ -669,7 +669,7 @@ const typeOf = (
 	if (schema.format === "iri-reference") {
 		const target = context.targets.get(`${owner}.${property}`);
 		if (target && context.resources.has(target)) {
-			return context.selectable
+			return context.selectable && !context.skipped.has(target)
 				? `${target} | ${iriOf(target)}`
 				: iriOf(target);
 		}
@@ -761,11 +761,17 @@ const sentObject = (
 	return lines.length ? `{\n\t${indent(lines.join("\n"))}\n}` : "{}";
 };
 
-const bodyType = (resource: Resource, context: Context) => {
-	const read = propertiesOf(resource.read, context);
+const bodyType = (
+	resource: Resource,
+	context: Context,
+	model = resource.name,
+	returned = resource.read,
+	routes: Route[] = [resource],
+) => {
+	const read = propertiesOf(returned, context);
 	const extras = sentObject(
 		resource.name,
-		Object.entries(writtenBy([resource], context)).filter(
+		Object.entries(writtenBy(routes, context)).filter(
 			([name, schema]) => schema.writeOnly || !Object.hasOwn(read, name),
 		),
 		[],
@@ -773,7 +779,7 @@ const bodyType = (resource: Resource, context: Context) => {
 	);
 	return extras === "{}"
 		? undefined
-		: `${lib(context, "WriteBody")}<${resource.name}> & ${extras}`;
+		: `${lib(context, "WriteBody")}<${model}> & ${extras}`;
 };
 
 const modelOf = (
@@ -882,12 +888,13 @@ const byPath = (routes: string[]) =>
 	);
 
 /** Writes the IRI type and the model of every resource an API Platform application documents, with the body of its writes when it cannot be deduced, a model for each other serialization its routes return, a body for each write route of its own and the filters and sorts of its collections, then the other objects its operations take or return. */
-export const generateTypes = (
+/** Writes the generated file, and counts the resources whose model it holds. */
+export const generate = (
 	openApi: OpenApiDocument,
 	hydraDocument?: HydraDocument,
 	keepNullValues = false,
 	config: Config = {},
-): string => {
+): { text: string; resources: number } => {
 	const renames = new Map(Object.entries(config.rename ?? {}));
 	const invalid = [...renames.values()].find(
 		(name) => !/^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(name),
@@ -1242,6 +1249,8 @@ export const generateTypes = (
 		context.names.set(schemaName(variant.schema) ?? name, name),
 	);
 	const served = new Map<string, Service>();
+	const mains = new Map<string, Service>();
+	const resourceTypes = new Set<string>();
 	const pattern = (path: string) => path.replace(/\{[^}]+\}/g, "{}");
 	const models = [...context.resources.values()]
 		.sort((a, b) => (a.name < b.name ? -1 : 1))
@@ -1325,6 +1334,7 @@ export const generateTypes = (
 								? [[segment, child]]
 								: [];
 						});
+				resourceTypes.add(name);
 				return {
 					name,
 					path,
@@ -1366,7 +1376,7 @@ export const generateTypes = (
 				const [, above = "", id = "", segment = ""] =
 					/^(.*)\/\{([^/{}]+)\}\/([^/{}]+)$/.exec(path) ?? [];
 				const at = pattern(above.slice(root.length));
-				const parent = served.get(at);
+				const parent = served.get(at) ?? mains.get(at);
 				const listing = `${parent?.name}.children`;
 				const variable = (placeholder: string) => {
 					const word = placeholder
@@ -1411,7 +1421,9 @@ export const generateTypes = (
 							: [...one.children().values()];
 					const written = new Map([
 						...options().flatMap(([option, type]): [string, string][] =>
-							type && isKept(type) ? [[option, type]] : [],
+							type && (option === "collection" || isKept(type))
+								? [[option, type]]
+								: [],
 						),
 						...(children.length
 							? [["children", `{\n\t\t${children.join("\n\t\t")}\n\t}`]]
@@ -1431,8 +1443,9 @@ export const generateTypes = (
 							return [];
 						}
 						const given = givenAt(context, path);
+						const type = given?.type ?? written.get(option) ?? "";
 						return [
-							`${option}${given?.optional ? "?" : ""}: ${given?.type ?? written.get(option)};`,
+							`${option}${given?.optional ? "?" : ""}: ${noteUses(context, path, type)};`,
 						];
 					});
 					return `{\n\t${lines.join("\n\t")}\n}`;
@@ -1442,6 +1455,37 @@ export const generateTypes = (
 				descriptions.get(resource.name) ?? resource.name,
 				`/${resource.path}`,
 			);
+			mains.set(main.at, main);
+			const written = new Map<string, Declaration>();
+			const writtenOn = (model: string) => {
+				const { name, variant } =
+					others.find(
+						(other) =>
+							other.name === model ||
+							other.aliases.some((alias) => alias.name === model),
+					) ?? {};
+				if (!name || !variant) {
+					return undefined;
+				}
+				const type = (context: Context) =>
+					bodyType(
+						resource,
+						context,
+						name,
+						variant.schema,
+						returning(variant.schema, variant.routes),
+					);
+				if (!written.has(name) && type(scoped)) {
+					const body = reserve(`${name}Body`);
+					written.set(name, {
+						name: body,
+						type: () =>
+							type({ ...scoped, path: body }) ??
+							`${lib(context, "WriteBody")}<${name}>`,
+					});
+				}
+				return written.get(name)?.name;
+			};
 			const families = (query?.filters ?? [])
 				.flatMap((group) =>
 					[group, ...group.aliases].flatMap(({ list }) => list),
@@ -1461,24 +1505,6 @@ export const generateTypes = (
 							(other) => pattern(other.replace(/^GET /, "")) === `${path}/{}`,
 						),
 					)?.name;
-					const base =
-						model ??
-						filters?.replace(/Filters\d*$/, "") ??
-						sorting?.replace(/Sort\d*$/, "") ??
-						sent?.replace(/Body\d*$/, "") ??
-						single;
-					if (base === undefined || route === `GET ${resource.collection}`) {
-						served.set(path, main);
-						return [];
-					}
-					const item = single ?? resource.name;
-					const members = model ?? resource.name;
-					const child = service(
-						reserve(`${base}Resource`),
-						`${root}${at}`,
-						item,
-					);
-					served.set(path, child);
 					const [, one] =
 						Object.entries(openApi.paths ?? {}).find(
 							([other]) => pattern(other) === `${path}/{}`,
@@ -1487,11 +1513,42 @@ export const generateTypes = (
 					const output = writing.some(Boolean)
 						? hasOutput(writing)
 						: resource.output;
+					const differs =
+						(listed !== undefined && model === undefined) ||
+						output !== resource.output;
+					const base =
+						model ??
+						filters?.replace(/Filters\d*$/, "") ??
+						sorting?.replace(/Sort\d*$/, "") ??
+						sent?.replace(/Body\d*$/, "") ??
+						single ??
+						(differs
+							? [false, true]
+									.map((first) => routeName(resource, route, context, first))
+									.find(
+										(candidate) =>
+											candidate !== resource.name &&
+											!context.resources.has(candidate),
+									)
+							: undefined);
+					if (base === undefined || route === `GET ${resource.collection}`) {
+						served.set(path, main);
+						return [];
+					}
+					const item = single ?? resource.name;
+					const taking = sent ?? (single ? writtenOn(single) : body);
+					const members = model ?? resource.name;
+					const child = service(
+						reserve(`${base}Resource`),
+						`${root}${at}`,
+						item,
+					);
+					served.set(path, child);
 					return [
 						described(child, () => [
 							["iri", iriOf(resource.name)],
 							["model", item],
-							["body", sent ?? body],
+							["body", taking],
 							["collection", members !== item && members],
 							["filters", filters ?? own[0]],
 							["sortBy", sorting ?? own[1]],
@@ -1588,6 +1645,7 @@ export const generateTypes = (
 							type: () => name,
 						})),
 					]),
+				...[...written.values()].sort((a, b) => (a.name < b.name ? -1 : 1)),
 				...(query?.filters ?? []).flatMap(
 					({ name, routes, query, aliases }) => [
 						{
@@ -1637,7 +1695,7 @@ export const generateTypes = (
 				]),
 				...families,
 			];
-			return { declarations };
+			return { name: resource.name, iri: iriOf(resource.name), declarations };
 		});
 	const plain = objects.map(
 		({ name, type, schema, returned, taken }): Declaration => {
@@ -1683,7 +1741,15 @@ export const generateTypes = (
 		type,
 		path: generatedOf(key),
 	}));
-	const skips = (config.skip ?? []).map(generatedOf);
+	const asked = (config.skip ?? []).map(generatedOf);
+	const whole = models.filter(({ name }) => asked.includes(name));
+	const skips = [
+		...asked,
+		...whole.flatMap(({ iri, declarations }) =>
+			declarations.map(({ name }) => name).filter((name) => name !== iri),
+		),
+	];
+	const identities = new Set(whole.map(({ iri }) => iri));
 	const empty = typed.find(({ type }) => !type.trim());
 	if (empty) {
 		throw new Error(`The type of ${empty.key} is empty`);
@@ -1691,13 +1757,30 @@ export const generateTypes = (
 	const paths = typed.map(({ path }) => path);
 	const clashes = [
 		...paths.filter(
-			(path, index) => paths.indexOf(path) !== index || skips.includes(path),
+			(path, index) => paths.indexOf(path) !== index || asked.includes(path),
 		),
-		...[...renames.keys()].filter((name) => skips.includes(name)),
+		...[...renames.keys()].filter((name) => asked.includes(name)),
 	];
 	if (clashes.length) {
 		throw new Error(
 			`The config changes ${[...new Set(clashes)].join(", ")} more than once`,
+		);
+	}
+	const lost = [...paths, ...renames.keys()].flatMap((path) => {
+		const parts = path.split(".");
+		const above = parts
+			.map((_, index) => parts.slice(0, index + 1).join("."))
+			.find((prefix) => skips.includes(prefix));
+		const owner = asked.includes(above ?? "")
+			? above
+			: whole.find(({ declarations }) =>
+					declarations.some(({ name }) => name === above),
+				)?.name;
+		return owner ? [`${path} with ${owner}`] : [];
+	});
+	if (lost.length) {
+		throw new Error(
+			`"skip" leaves out what the config changes: ${lost.join(", ")}`,
 		);
 	}
 	typed.forEach(({ key, type, path }) =>
@@ -1709,20 +1792,44 @@ export const generateTypes = (
 		const heading = typeof comment === "function" ? comment() : comment;
 		return `${heading ? `${heading}\n` : ""}export type ${name} =${written.startsWith("\n") ? "" : " "}${written};`;
 	};
-	const blocks = [
-		...models,
-		...plain.map((declaration) => ({ declarations: [declaration] })),
-	]
-		.map(({ declarations }) => ({
-			declarations: declarations
-				.filter(
-					({ name, isWritten }) =>
-						!context.skipped.has(name) && (isWritten?.() ?? true),
-				)
-				.map((declaration) => ({
-					name: declaration.name,
-					text: declare(declaration),
-				})),
+	const drafts = [
+		...models.map(({ declarations }) => declarations),
+		...plain.map((declaration) => [declaration]),
+	].map((declarations) =>
+		declarations
+			.filter(
+				({ name, isWritten }) =>
+					!context.skipped.has(name) && (isWritten?.() ?? true),
+			)
+			.map((declaration) => ({
+				declaration,
+				text: identities.has(declaration.name)
+					? undefined
+					: declare(declaration),
+			})),
+	);
+	const mentions = namesIn(
+		drafts.flatMap((draft) => draft.map(({ text }) => text ?? "")).join("\n"),
+	);
+	const identified = new Map<string, string>();
+	const awaited = () =>
+		drafts
+			.flat()
+			.find(
+				({ declaration: { name }, text }) =>
+					text === undefined && !identified.has(name) && mentions.has(name),
+			)?.declaration;
+	for (let next = awaited(); next; next = awaited()) {
+		const text = declare(next);
+		identified.set(next.name, text);
+		namesIn(text).forEach((name) => mentions.add(name));
+	}
+	const blocks = drafts
+		.map((draft) => ({
+			declarations: draft.flatMap(({ declaration: { name }, text }) => {
+				const written = text ?? identified.get(name);
+				return written === undefined ? [] : [{ name, text: written }];
+			}),
 		}))
 		.filter(({ declarations }) => declarations.length);
 	const kept = new Set(
@@ -1743,6 +1850,15 @@ export const generateTypes = (
 			return !all.has(path) && !context.used.has(path) && !left;
 		}),
 	];
+	const required = unknown.filter((key) => {
+		const [, type] = /^(.+)\.(?:iri|model)$/.exec(generatedOf(key)) ?? [];
+		return type !== undefined && kept.has(type) && resourceTypes.has(type);
+	});
+	if (required.length) {
+		throw new Error(
+			`A resource type cannot lose its iri or its model: ${required.join(", ")}`,
+		);
+	}
 	if (unknown.length) {
 		throw new Error(
 			`The generated file has no type or property named ${unknown.join(", ")}`,
@@ -1825,5 +1941,11 @@ export const generateTypes = (
 	if (twice) {
 		throw new Error(`Two generated types are named ${twice}`);
 	}
-	return `${generated}\n`;
+	return {
+		text: `${generated}\n`,
+		resources: models.filter(({ name }) => kept.has(name)).length,
+	};
 };
+
+export const generateTypes = (...args: Parameters<typeof generate>): string =>
+	generate(...args).text;

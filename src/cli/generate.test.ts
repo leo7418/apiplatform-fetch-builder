@@ -2238,6 +2238,113 @@ export type TaskStats = {
 		);
 	});
 
+	test("should leave out every type of a skipped resource, and keep its IRI type for the kept types that name it", () => {
+		const text = { type: "string" };
+		const shape = (properties: Record<string, object>) => ({
+			type: "object",
+			properties,
+		});
+		const parameters = [
+			{ name: "title", in: "query", schema: text },
+			{ name: "order[title]", in: "query", schema: text },
+		];
+		const shop: OpenApiDocument = {
+			paths: {
+				"/books": {
+					get: { ...listed("Book.jsonld").get, parameters },
+					post: { responses: { "201": content("Book.jsonld-created") } },
+				},
+				"/books/{id}": item("Book.jsonld"),
+				"/shops": listed("Shop.jsonld"),
+				"/shops/{id}": item("Shop.jsonld"),
+				"/shops/{shopId}/books": listed("Book.jsonld-shop"),
+				"/tags/{id}": item("Tag.jsonld"),
+			},
+			components: {
+				schemas: {
+					"Tag.jsonld": shape({ label: text }),
+					"Book.jsonld": shape({ title: text }),
+					"Book.jsonld-created": shape({ title: text, token: text }),
+					"Book.jsonld-shop": shape({ title: text, shelf: text }),
+					"Shop.jsonld": shape({ name: text, bestseller: iri }),
+				},
+			},
+		};
+		const relations = {
+			supportedClass: [
+				{
+					"@id": "#Shop",
+					title: "Shop",
+					supportedProperty: [
+						{ title: "bestseller", property: { range: "#Book" } },
+					],
+				},
+				{ "@id": "#Book", title: "Book", supportedProperty: [] },
+			],
+		};
+		const skip = ["Book"];
+		const related = generateTypes(shop, relations, false, { skip });
+
+		assert.match(
+			generateTypes(shop),
+			/BookCreated[^]*ShopBook[^]*BookFilters[^]*BookSort[^]*BookResource[^]*ShopBookResource[^]*\tchildren: \{\n\t\tbooks: ShopBookResource;/,
+		);
+		assert.doesNotMatch(
+			generateTypes(shop, undefined, false, { skip }),
+			/Book|children/,
+		);
+		assert.doesNotMatch(related, /Book(?!Iri)|children/);
+		assert.match(
+			related,
+			/export type BookIri = Iri<"books", string \| number>;\n\nexport type ShopIri = [^]*\treadonly bestseller: BookIri;\n/,
+		);
+		assert.match(
+			generateTypes(shop, undefined, false, {
+				types: { ShopIri: "BookIri | Iri<'shops'>", "Tag.label": "ShopIri" },
+				skip: ["Book", "Shop"],
+			}),
+			/export type BookIri = Iri<"books", string \| number>;\n\nexport type ShopIri = BookIri \| Iri<'shops'>;\n\nexport type TagIri = /,
+		);
+		assert.match(
+			generateTypes(openApi, hydraDocument, false, { skip: ["Author"] }),
+			/\tauthor: AuthorIri;\n/,
+		);
+		assert.throws(
+			() =>
+				generateTypes(shop, relations, false, { skip: ["Book", "BookIri"] }),
+			{ message: "Kept types use skipped ones: Shop.bestseller uses BookIri" },
+		);
+		assert.throws(
+			() =>
+				generateTypes(shop, undefined, false, {
+					rename: { BookCreated: "NewBook" },
+					skip,
+				}),
+			{
+				message:
+					'"skip" leaves out what the config changes: BookCreated with Book',
+			},
+		);
+		assert.throws(
+			() =>
+				generateTypes(shop, undefined, false, {
+					types: { "ShopBook.shelf": "number", "Book.title.length": "5" },
+					skip: ["Book", "Book.title"],
+				}),
+			{
+				message:
+					'"skip" leaves out what the config changes: ShopBook.shelf with Book, Book.title.length with Book',
+			},
+		);
+		assert.throws(
+			() => generateTypes(shop, undefined, false, { skip: ["ShopBook"] }),
+			{
+				message:
+					"Kept types use skipped ones: ShopBookResource.collection uses ShopBook",
+			},
+		);
+	});
+
 	test("should read a name that a generated type and a new name share as the generated one", () => {
 		const generated = generateTypes(openApi, hydraDocument, false, {
 			rename: {
@@ -2773,6 +2880,16 @@ export type CompanyUserResource = {
 						responses: { "201": content("User.jsonld") },
 					},
 				},
+				"/admin/users": listed("User.jsonld-admin"),
+				"/admin/users/{id}": {
+					...item("User.jsonld-admin"),
+					patch: written("User-admin"),
+				},
+				"/support/users": listed("User.jsonld-support"),
+				"/support/users/{id}": {
+					...item("User.jsonld-support"),
+					patch: written("User-support"),
+				},
 			},
 			components: {
 				schemas: {
@@ -2780,6 +2897,10 @@ export type CompanyUserResource = {
 					"User.jsonld": shape("name"),
 					"User-write": shape("name", "plainPassword"),
 					"User-invite": shape("email"),
+					"User.jsonld-admin": shape("name", "disabled"),
+					"User-admin": shape("disabled", "resetToken"),
+					"User.jsonld-support": shape("name", "locked"),
+					"User-support": shape("locked"),
 				},
 			},
 		});
@@ -2795,6 +2916,80 @@ export type CompanyUserResource = {
 		assert.match(
 			generated,
 			/export type TeamUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: TeamUserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type AdminUserBody = WriteBody<AdminUser> & \{\n\tresetToken\?: string;\n\};\n/,
+		);
+		assert.match(
+			generated,
+			/export type AdminUserResource = \{\n\tiri: UserIri;\n\tmodel: AdminUser;\n\tbody: AdminUserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type SupportUser = \{\n\treadonly name: string;\n\tlocked: string;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type SupportUserResource = \{\n\tiri: UserIri;\n\tmodel: SupportUser;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
+		);
+	});
+
+	test("should give a route a resource type when it cannot share the one of its resource", () => {
+		const text = { type: "string" };
+		const shape = (...names: string[]) => ({
+			type: "object",
+			properties: Object.fromEntries(names.map((name) => [name, text])),
+		});
+		const created = (status: string) => ({
+			requestBody: content("Task.jsonld"),
+			responses: { [status]: status === "204" ? {} : content("Task.jsonld") },
+		});
+		const generated = generateTypes({
+			paths: {
+				"/users": listed("User.jsonld-list"),
+				"/users/{id}": item("User.jsonld"),
+				"/companies": listed("Company.jsonld"),
+				"/companies/{id}": item("Company.jsonld"),
+				"/companies/{companyId}/users": listed("User.jsonld"),
+				"/tasks": { ...listed("Task.jsonld"), post: created("201") },
+				"/tasks/{id}": item("Task.jsonld"),
+				"/companies/{companyId}/tasks": {
+					...listed("Task.jsonld"),
+					post: created("204"),
+				},
+				"/notes/{id}": item("Note.jsonld"),
+				"/notes/{noteId}/comments": listed("Comment.jsonld-note"),
+				"/comments/{id}": item("Comment.jsonld"),
+			},
+			components: {
+				schemas: {
+					"User.jsonld-list": shape("name"),
+					"User.jsonld": shape("name", "email"),
+					"Company.jsonld": shape("name"),
+					"Task.jsonld": shape("title"),
+					"Note.jsonld": shape("text"),
+					"Comment.jsonld": shape("text", "author"),
+					"Comment.jsonld-note": shape("text"),
+				},
+			},
+		});
+
+		assert.match(
+			generated,
+			/export type UserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tcollection: UserList;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\};\n\/\/ As a service: entityServiceBuilder<CompanyResource>\(api, "\/companies"\)\.sub\(companyId, "users"\)\nexport type CompanyUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type CompanyTaskResource = \{\n\tiri: TaskIri;\n\tmodel: Task;\n\tfilters: TaskFilters;\n\tsortBy: TaskSort;\n\toutput: false;\n\};/,
+		);
+		assert.match(
+			generated,
+			/\tchildren: \{\n\t\ttasks: CompanyTaskResource;\n\t\tusers: CompanyUserResource;\n\t\};/,
+		);
+		assert.match(
+			generated,
+			/\/\/ As a service: entityServiceBuilder<NoteResource>\(api, "\/notes"\)\.sub\(noteId, "comments"\)\nexport type NoteCommentResource = /,
 		);
 	});
 
@@ -2929,7 +3124,9 @@ export type AdminUserResource = {
 		);
 
 		const changed = generateTypes(nested, undefined, false, {
-			types: { "AdminUserResource.children.tasks?": "TaskResource" },
+			types: {
+				"AdminUserResource.children.tasks?": "{ iri: TaskIri; model: object }",
+			},
 			skip: [
 				"AdminUserResource.children.user-notes",
 				"UserResource.sortBy",
@@ -2939,8 +3136,10 @@ export type AdminUserResource = {
 
 		assert.match(
 			changed,
-			/export type AdminUserResource = \{\n\tiri: UserIri;\n\tmodel: AdminUser;\n\tcollection: User;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\tchildren: \{\n\t\ttasks\?: TaskResource;\n\t\};\n\};/,
+			/export type AdminUserResource = \{\n\tiri: UserIri;\n\tmodel: AdminUser;\n\tcollection: User;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\tchildren: \{\n\t\ttasks\?: \{ iri: TaskIri; model: object \};\n\t\};\n\};/,
 		);
+		assert.match(changed, /export type TaskIri = /);
+		assert.doesNotMatch(changed, /Task(?!Iri)/);
 		assert.match(
 			changed,
 			/export type UserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tfilters: UserFilters;\n\};/,
@@ -2948,7 +3147,7 @@ export type AdminUserResource = {
 		assert.throws(
 			() =>
 				generateTypes(nested, undefined, false, { skip: ["UserResource.iri"] }),
-			/no type or property named UserResource\.iri/,
+			/A resource type cannot lose its iri or its model: UserResource\.iri/,
 		);
 	});
 
