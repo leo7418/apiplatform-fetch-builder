@@ -268,7 +268,7 @@ describe("fetch-builder tests GET query", () => {
 		const spy = async (input: RequestInfo | URL) => {
 			assert.match(
 				input.toString(),
-				/https:\/\/example.com\/items\?pagination=true&page=2&itemsPerPage=20&order%5Bname%5D=ASC/,
+				/https:\/\/example.com\/items\?pagination=true&page=2&itemsPerPage=20&order%5Bname%5D=asc/,
 			);
 
 			return new Response(JSON.stringify({ items: [] }), {
@@ -1513,7 +1513,7 @@ describe("fetch-builder query string", () => {
 		await builder.withQuery({}).fetch();
 
 		assert.deepEqual(urls, [
-			"https://example.com/items?page=2&order%5Bname%5D=ASC",
+			"https://example.com/items?page=2&order%5Bname%5D=asc",
 			"https://example.com/items?page=2",
 		]);
 	});
@@ -1820,6 +1820,140 @@ describe("fetch-builder array filters", () => {
 	});
 });
 
+describe("fetch-builder nested filters", () => {
+	test("should send the values of a filter record under its keys", async () => {
+		const queries: string[] = [];
+		global.fetch = async (input) => {
+			queries.push(decodeURIComponent(new URL(input.toString()).search));
+			return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		};
+		const items = fetcher.get<{ items: object[] }>("/items");
+
+		await items
+			.withQuery({
+				filters: [
+					{ id: "owner", value: { team: ["/teams/1", "/teams/2"] } },
+					{ id: "enabled", value: [true, false] },
+				],
+			})
+			.fetch();
+		await items
+			.withQuery({
+				filters: [
+					{
+						id: "price",
+						value: {
+							range: {
+								min: 1,
+								max: null,
+								since: new Date("2020-01-01T00:00:00Z"),
+								currencies: [],
+							},
+						},
+					},
+				],
+			})
+			.fetch();
+
+		assert.deepEqual(queries, [
+			"?owner[team][]=/teams/1&owner[team][]=/teams/2&enabled[]=true&enabled[]=false",
+			"?price[range][min]=1&price[range][since]=2020-01-01T00:00:00.000Z",
+		]);
+	});
+
+	test("should refuse a nested value that cannot be sent", async () => {
+		const items = fetcher.get<{ items: object[] }>("/items");
+
+		await assert.rejects(
+			() =>
+				items
+					.withQuery({
+						filters: [{ id: "owner", value: { team: new Map() as never } }],
+					})
+					.fetch(),
+			{ name: "TypeError", message: 'Unsupported filter value: "owner[team]"' },
+		);
+		await assert.rejects(
+			() =>
+				items
+					.withQuery({
+						filters: [{ id: "owner", value: { team: { "a]b": 1 } } }],
+					})
+					.fetch(),
+			{ name: "TypeError", message: 'Unsafe filter sub-key key: "a]b"' },
+		);
+		for (const value of [[{ team: "/teams/1" }], ["a", null], [new Date()]]) {
+			await assert.rejects(
+				() =>
+					items
+						.withQuery({
+							// @ts-expect-error a list holds scalars only
+							filters: [{ id: "owner", value: { team: value } }],
+						})
+						.fetch(),
+				{
+					name: "TypeError",
+					message: 'Unsupported filter value: "owner[team][]"',
+				},
+			);
+		}
+	});
+
+	test("should refuse a resource as a filter value", async () => {
+		type TeamIri = `/teams/${number}`;
+		const team = { "@id": "/teams/1", "@type": "Team", name: "Core" } as
+			| { "@id": TeamIri; "@type": string; name: string }
+			| TeamIri;
+
+		await assert.rejects(
+			() =>
+				fetcher
+					.get<{ items: object[] }>("/items")
+					// @ts-expect-error a relation is filtered by its IRI
+					.withQuery({ filters: [{ id: "team", value: team }] })
+					.fetch(),
+			{ name: "TypeError", message: 'Unsafe filter sub-key key: "@id"' },
+		);
+	});
+});
+
+describe("fetch-builder filters given as an object", () => {
+	test("should send one filter per property and leave out the empty ones", async () => {
+		const queries: string[] = [];
+		global.fetch = async (input) => {
+			queries.push(decodeURIComponent(new URL(input.toString()).search));
+			return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		};
+		const items = fetcher.get<{ items: object[] }>("/items");
+
+		await items
+			.withQuery({
+				filters: {
+					status: ["active", "paused"],
+					name: undefined,
+					archived: null,
+					exists: { owner: true },
+					"owner.name": "Ada",
+				},
+			})
+			.fetch();
+		await items.withQuery({ filters: {} }).fetch();
+
+		assert.deepEqual(queries, [
+			"?status[]=active&status[]=paused&exists[owner]=true&owner.name=Ada",
+			"",
+		]);
+		await assert.rejects(
+			() => items.withQuery({ filters: { "a&b": 1 } }).fetch(),
+			{ name: "TypeError", message: 'Unsafe filter key: "a&b"' },
+		);
+		await assert.rejects(
+			() => items.withQuery({ filters: new Map() as never }).fetch(),
+			{ name: "TypeError", message: "Unsupported filters" },
+		);
+	});
+});
+
 describe("fetch-builder date filters", () => {
 	test("should send a date of a filter record as an ISO string", async () => {
 		const urls: string[] = [];
@@ -1887,7 +2021,7 @@ describe("fetch-builder default GET query", () => {
 			.fetch();
 
 		assert.deepEqual(urls, [
-			"https://example.com/items?order%5Bname%5D=DESC",
+			"https://example.com/items?order%5Bname%5D=desc",
 			"https://example.com/items?itemsPerPage=50",
 			"https://example.com/items?active=true",
 		]);

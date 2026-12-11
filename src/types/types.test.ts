@@ -3,8 +3,14 @@ import assert from "node:assert/strict";
 
 import entityServiceBuilder, {
 	type EntityService,
+	type EntityResource,
 } from "../lib/entity-service-builder.ts";
-import fetchBuilder, { type QueryOptions } from "../lib/fetch-builder.ts";
+import fetchBuilder, {
+	type QueryFilter,
+	type QueryFilters,
+	type QueryOptions,
+	type QuerySort,
+} from "../lib/fetch-builder.ts";
 import type { ReplaceBody, WriteBody } from "./body.ts";
 import type { Collection, PartialCollection } from "./collection.ts";
 import type { AbsoluteIri, AnyIri, GetIri, Iri, IriId } from "./iri.ts";
@@ -64,7 +70,10 @@ describe("types", () => {
 
 	test("an IRI of any path should take a path of several segments, in a service and in a collection typed without its IRI", () => {
 		type TagIri = Iri<string, string | number>;
-		const tags = entityServiceBuilder<TagIri, { name: string }>(api, "/tags");
+		const tags = entityServiceBuilder<{ iri: TagIri; model: { name: string } }>(
+			api,
+			"/tags",
+		);
 		const read = () => [tags.get(1), tags.get("/api/v2/tags/1")];
 		const first = (list: Collection<{ name: string }>) =>
 			list.member[0]["@id"] === "/api/v2/tags/1";
@@ -118,19 +127,387 @@ describe("types", () => {
 
 		assert.equal(
 			urls[0],
-			"https://example.com/api/users?order%5Bcompany.name%5D=ASC&name=Alice&exists%5Bemail%5D=true",
+			"https://example.com/api/users?order%5Bcompany.name%5D=asc&name=Alice&exists%5Bemail%5D=true",
 		);
+	});
+
+	test("the entries of a query should be typed by name", async () => {
+		const urls: string[] = [];
+		global.fetch = async (input) => {
+			urls.push(decodeURIComponent(input.toString()));
+			return new Response(JSON.stringify({}), { status: 200 });
+		};
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
+		const filters: QueryFilter[] = [
+			{ id: "status", value: ["active"] },
+			{ id: "createdAt", value: { after: new Date("2020-01-01T00:00:00Z") } },
+		];
+		const sortBy: QuerySort<SelectionPath<Users>>[] = [
+			{ id: "company.name", desc: true },
+		];
+		const unknown: QuerySort<SelectionPath<Users>> = {
+			// @ts-expect-error sorting takes a property path
+			id: "unknown",
+			desc: true,
+		};
+		const checks: [
+			Equal<QuerySort, { id: string; desc: boolean }>,
+			Equal<QueryFilter["id"], string>,
+			Equal<
+				NonNullable<QueryOptions<Users, []>["sortBy"]>[number],
+				QuerySort<SelectionPath<Users>>
+			>,
+		] = [true, true, true];
+
+		await api.get<Users>("/users").withQuery({ filters, sortBy }).fetch();
+		await users.getAll({ filters, sortBy });
+
+		assert.ok(checks.every(Boolean));
+		assert.equal(unknown.id, "unknown");
+		assert.deepEqual(urls, [
+			"https://example.com/api/users?order[company.name]=desc&status[]=active&createdAt[after]=2020-01-01T00:00:00.000Z",
+			"https://example.com/api/users?order[company.name]=desc&status[]=active&createdAt[after]=2020-01-01T00:00:00.000Z",
+		]);
+	});
+
+	test("a service built without a type argument should take any filter, any body and any segment", async () => {
+		const urls: string[] = [];
+		global.fetch = async (input) => {
+			urls.push(decodeURIComponent(input.toString()));
+			return new Response(
+				JSON.stringify({ "@id": "/api/books/1", member: [], totalItems: 0 }),
+				{ status: 200 },
+			);
+		};
+		type Shelf = { name: string };
+		type ShelfIri = Iri<"api/shelves">;
+
+		type ShelfChildren = {
+			books: { iri: Iri<"api/books">; model: { title: string } };
+		};
+		const untyped = entityServiceBuilder(api, "/books");
+		const shelves = entityServiceBuilder<{
+			iri: ShelfIri;
+			model: Shelf;
+			children?: ShelfChildren;
+		}>(api, "/shelves");
+		const flat = entityServiceBuilder<{ iri: ShelfIri; model: Shelf }>(
+			api,
+			"/shelves",
+		);
+		const booksOf = <
+			R extends EntityResource & { children: { books: EntityResource } },
+		>(
+			service: EntityService<R>,
+			id: IriId<R["iri"]>,
+		) => service.sub(id, "books");
+
+		const page = await untyped.getAll({
+			filters: [{ id: "title", value: "a" }],
+		});
+		const created = await untyped.create({ title: "Dune" });
+		await untyped.sub(1, "chapters").sub(2, "notes").getAll();
+		const shelved = await shelves.sub(1, "books").getAll();
+		await booksOf(
+			entityServiceBuilder<{
+				iri: ShelfIri;
+				model: Shelf;
+				children: ShelfChildren;
+			}>(api, "/shelves"),
+			2,
+		).getAll();
+		const refused = () => [
+			// @ts-expect-error a segment the resource does not list
+			shelves.sub(1, "authors"),
+			// @ts-expect-error a resource given without children has none
+			flat.sub(1, "books"),
+			// @ts-expect-error a child is a resource type, not a model
+			entityServiceBuilder<{
+				iri: ShelfIri;
+				model: Shelf;
+				children: { books: { title: string } };
+			}>(api, "/shelves"),
+		];
+		const checks: [Equal<(typeof shelved.member)[number]["title"], string>] = [
+			true,
+		];
+
+		assert.ok(checks.every(Boolean));
+		assert.equal(typeof refused, "function");
+		assert.equal(page.totalItems, 0);
+		assert.deepEqual(shelved.member, []);
+		assert.equal(created["@id"], "/api/books/1");
+		assert.deepEqual(urls, [
+			"https://example.com/api/books?title=a",
+			"https://example.com/api/books",
+			"https://example.com/api/books/1/chapters/2/notes",
+			"https://example.com/api/shelves/1/books",
+			"https://example.com/api/shelves/2/books",
+		]);
+	});
+
+	test("a service given its filters and its sorts should refuse any other", async () => {
+		const urls: string[] = [];
+		global.fetch = async (input) => {
+			urls.push(decodeURIComponent(input.toString()));
+			return new Response(JSON.stringify({ member: [] }), { status: 200 });
+		};
+		type BookIri = Iri<"api/books">;
+		type Book = { title: string; isbn: string; subtitle?: string };
+		type BookFilters = {
+			isbn?: string | string[];
+			title?: string;
+			publishedAt?: { before?: string; after?: string };
+			available?: boolean;
+			price?: number | number[] | { between?: string; gt?: string };
+			exists?: { subtitle?: boolean };
+			format?: "hardcover" | "paperback" | ("hardcover" | "paperback")[];
+			owner?: { team?: number[] };
+		};
+		type BookSort = "title" | "shelf.name";
+		const books = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			filters: BookFilters;
+			sortBy: BookSort;
+		}>(api, "/books");
+		const loose = entityServiceBuilder<{ iri: BookIri; model: Book }>(
+			api,
+			"/books",
+		);
+		const extended = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			filters: BookFilters & { secretLabel?: string };
+		}>(api, "/books");
+		const closed = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+			filters: {};
+			sortBy: never;
+		}>(api, "/books");
+		const parcels = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			filters: { length?: number; title?: string };
+		}>(api, "/parcels");
+		const optional = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			filters?: BookFilters;
+			sortBy?: BookSort;
+		}>(api, "/books");
+		const resource = { "@id": "/api/books/1", title: "Dune" };
+		const entries: QueryFilter<BookFilters>[] = [{ id: "isbn", value: "1" }];
+		const sorts: QuerySort<BookSort>[] = [{ id: "shelf.name", desc: true }];
+
+		await books.getAll({
+			sortBy: [{ id: "title", desc: false }],
+			filters: [
+				{ id: "isbn", value: ["1", 2] },
+				{
+					id: "publishedAt",
+					value: { after: new Date("2020-01-01T00:00:00Z"), before: null },
+				},
+				{ id: "available", value: true },
+				{ id: "price", value: { gt: 10 } },
+				{ id: "price", value: "12" },
+				{ id: "exists", value: { subtitle: false } },
+				{ id: "format", value: ["hardcover"] },
+				{ id: "owner", value: { team: [1, "2"] } },
+			],
+		});
+		await books.getAllPages({
+			from: "/shelves/1/books",
+			filters: entries,
+			sortBy: sorts,
+		});
+		await extended.getAll({
+			filters: [{ id: "secretLabel", value: "A" }],
+			sortBy: [{ id: "subtitle", desc: false }],
+		});
+		await loose.getAll({ filters: [{ id: "anything", value: [true] }] });
+		await closed.getAll({ filters: [], sortBy: [], properties: ["title"] });
+		const map: BookFilters = { isbn: "3", exists: { subtitle: true } };
+		const wider: QueryFilters<BookFilters> = {
+			isbn: 3,
+			price: { gt: 10 },
+			publishedAt: { after: new Date("2020-01-01T00:00:00Z") },
+		};
+		const any: QueryFilters = { anything: [1, 2] };
+		await books.getAll({ filters: map });
+		await books.getAllPages({ filters: wider }, () => false);
+		await loose.getAll({ filters: any });
+		const state: Record<string, string | string[] | undefined> = {
+			status: "active",
+		};
+		const name = "owner";
+		await loose.getAll({ filters: state });
+		await loose.getAll({
+			filters: { [name]: { team: ["/teams/1"] }, 2024: true },
+		});
+		await api
+			.get<Users>("/users")
+			.withQuery({ filters: Object.fromEntries(new URLSearchParams("a=1")) })
+			.fetch();
+		await books.getAllPages({
+			pageSize: 20,
+			filters: {
+				title: undefined,
+				available: null,
+				price: { gt: 10 },
+				publishedAt: { after: new Date("2020-01-01T00:00:00Z") },
+				format: ["paperback"],
+			},
+		});
+		await extended.getAll({ filters: { secretLabel: "A", isbn: ["1"] } });
+		await loose.getAll({ filters: { anything: 1, "shelf.name": ["a"] } });
+		await closed.getAll({ filters: {} });
+		await parcels.getAll({ filters: { length: 2 } });
+		await parcels.getAll({ filters: [{ id: "length", value: 2 }] });
+		await optional.getAll({ sortBy: [{ id: "title", desc: true }] });
+		const refused = () => [
+			// @ts-expect-error a name that is not a filter
+			books.getAll({ filters: [{ id: "isbm", value: "1" }] }),
+			// @ts-expect-error a name that is not a filter, when reading every page
+			books.getAllPages({ filters: [{ id: "subtitle", value: "1" }] }),
+			// @ts-expect-error a property the collection is not sorted by
+			books.getAll({ sortBy: [{ id: "isbn", desc: false }] }),
+			// @ts-expect-error a filter that takes one value
+			books.getAll({ filters: [{ id: "title", value: ["a"] }] }),
+			books.getAll({
+				// @ts-expect-error a key the filter does not take
+				filters: [{ id: "publishedAt", value: { afterwards: "2020" } }],
+			}),
+			// @ts-expect-error a value out of the enumeration
+			books.getAll({ filters: [{ id: "format", value: "audio" }] }),
+			// @ts-expect-error a boolean filter takes a boolean
+			books.getAll({ filters: [{ id: "available", value: "yes" }] }),
+			// @ts-expect-error a date goes under a key
+			books.getAll({ filters: [{ id: "title", value: new Date() }] }),
+			// @ts-expect-error a filter added by hand does not open the others
+			extended.getAll({ filters: [{ id: "anything", value: "1" }] }),
+			// @ts-expect-error a collection that documents no filter takes none
+			closed.getAll({ filters: [{ id: "title", value: "1" }] }),
+			// @ts-expect-error a collection that documents no sorting takes none
+			closed.getAllPages({ sortBy: [{ id: "title", desc: false }] }),
+			// @ts-expect-error a name that is not a filter, as a property
+			books.getAll({ filters: { isbm: "1" } }),
+			// @ts-expect-error a filter that takes one value, as a property
+			books.getAll({ filters: { title: ["a"] } }),
+			// @ts-expect-error a key the filter does not take, as a property
+			books.getAll({ filters: { publishedAt: { afterwards: "2020" } } }),
+			// @ts-expect-error a date goes under a key, as a property too
+			books.getAll({ filters: { title: new Date() } }),
+			// @ts-expect-error no filter at all, as a property either
+			closed.getAll({ filters: { title: "1" } }),
+			// @ts-expect-error a list is not taken for an object through a filter named length
+			parcels.getAll({ filters: [{ id: "titel", value: "a" }] }),
+			// @ts-expect-error neither is a string
+			parcels.getAll({ filters: "title=a" }),
+			// @ts-expect-error options written as optional keys are checked too
+			optional.getAll({ sortBy: [{ id: "isbn", desc: false }] }),
+			// @ts-expect-error a resource is not an object of filters
+			loose.getAll({ filters: resource }),
+		];
+		const checks: [
+			Equal<QueryFilter<BookFilters>["id"], keyof BookFilters>,
+			Equal<
+				Extract<QueryFilter<BookFilters>, { id: "available" }>["value"],
+				boolean
+			>,
+			Equal<QuerySort<BookSort>["id"], BookSort>,
+		] = [true, true, true];
+
+		assert.ok(checks.every(Boolean));
+		assert.equal(typeof refused, "function");
+		assert.deepEqual(urls, [
+			"https://example.com/api/books?order[title]=asc&isbn[]=1&isbn[]=2&publishedAt[after]=2020-01-01T00:00:00.000Z&available=true&price[gt]=10&price=12&exists[subtitle]=false&format[]=hardcover&owner[team][]=1&owner[team][]=2",
+			"https://example.com/api/shelves/1/books?itemsPerPage=100&order[shelf.name]=desc&isbn=1",
+			"https://example.com/api/books?order[subtitle]=asc&secretLabel=A",
+			"https://example.com/api/books?anything[]=true",
+			"https://example.com/api/books?properties[]=title",
+			"https://example.com/api/books?isbn=3&exists[subtitle]=true",
+			"https://example.com/api/books?itemsPerPage=100&isbn=3&price[gt]=10&publishedAt[after]=2020-01-01T00:00:00.000Z",
+			"https://example.com/api/books?anything[]=1&anything[]=2",
+			"https://example.com/api/books?status=active",
+			"https://example.com/api/books?2024=true&owner[team][]=/teams/1",
+			"https://example.com/api/users?a=1",
+			"https://example.com/api/books?itemsPerPage=20&price[gt]=10&publishedAt[after]=2020-01-01T00:00:00.000Z&format[]=paperback",
+			"https://example.com/api/books?secretLabel=A&isbn[]=1",
+			"https://example.com/api/books?anything=1&shelf.name[]=a",
+			"https://example.com/api/books",
+			"https://example.com/api/parcels?length=2",
+			"https://example.com/api/parcels?length=2",
+			"https://example.com/api/books?order[title]=desc",
+		]);
+	});
+
+	test("a helper generic over the options should take a service declared with its filters", async () => {
+		respond({ member: [], totalItems: 0 });
+		type BookIri = Iri<"api/books">;
+		type Book = { title: string; isbn: string };
+		type BookFilters = { isbn?: string | string[] };
+		const books = entityServiceBuilder<{
+			iri: BookIri;
+			model: Book;
+			filters: BookFilters;
+			sortBy: "title";
+		}>(api, "/books");
+		const load = <R extends EntityResource>(
+			service: EntityService<R>,
+			id: IriId<R["iri"]>,
+		): Promise<Item<Read<R["model"]>, R["iri"]>> => service.get(id);
+		const patch = <R extends EntityResource>(
+			service: EntityService<R>,
+			id: IriId<R["iri"]>,
+			body: Parameters<EntityService<R>["update"]>[1],
+		): ReturnType<EntityService<R>["update"]> => service.update(id, body);
+		const list = <R extends EntityResource>(
+			service: EntityService<R>,
+			{
+				filters,
+				sortBy,
+			}: Pick<
+				NonNullable<Parameters<EntityService<R>["getAll"]>[0]>,
+				"filters" | "sortBy"
+			>,
+			pageIndex = 0,
+		) => service.getAll({ filters, sortBy, pageIndex, pageSize: 20 });
+		const narrow = <I extends AnyIri, T extends object>(
+			service: EntityService<{ iri: I; model: T }>,
+		) => service;
+
+		await load(books, 1);
+		await patch(books, 1, { title: "Dune" });
+		const page = await list(books, {
+			filters: { isbn: "1" },
+			sortBy: [{ id: "title", desc: false }],
+		});
+		const refused = () => [
+			// @ts-expect-error the filters of the service are checked through the helper
+			list(books, { filters: { isbm: "1" } }),
+			// @ts-expect-error a helper typed without the options takes a service declared without
+			narrow(books),
+		];
+
+		assert.equal(page.totalItems, 0);
+		assert.equal(typeof refused, "function");
 	});
 
 	test("generic code should use what a service or a fetcher reads", async () => {
 		respond({ name: "Alice", member: [{ name: "Bob" }], totalItems: 1 });
 		type Named = { name: string };
 		const nameOf = async <I extends AnyIri, T extends Named>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 			id: IriId<I>,
 		): Promise<string> => (await service.get(id)).name;
 		const listed = async <I extends AnyIri, T extends Named>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 		): Promise<[number, string[]]> => {
 			const page = await service.getAll({ pageIndex: 1, pageSize: 20 });
 			const all = await service.getAllPages();
@@ -147,7 +524,10 @@ describe("types", () => {
 			(await api.get<Collection<T, I>>(url).fetch()).member.map(
 				(member) => member.name,
 			);
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 
 		assert.deepEqual(
 			[
@@ -172,7 +552,7 @@ describe("types", () => {
 			T extends object,
 			P extends PropertyPath<Item<T, I>>[],
 		>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 			id: IriId<I>,
 			query: QueryOptions<Item<T, I>, P>,
 		): Promise<PropertyValue<Item<T, I>, P[number]>> => service.get(id, query);
@@ -181,11 +561,14 @@ describe("types", () => {
 			T extends object,
 			P extends PropertyPath<Collection<T, I>>[],
 		>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 			query: QueryOptions<Collection<T, I>, P>,
 		): Promise<PropertyValue<Collection<T, I>, P[number]>> =>
 			service.getAll(query);
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 
 		const one = await select(users, 1, { properties: ["name"] });
 		const page = await list(users, { properties: ["name"] });
@@ -197,7 +580,10 @@ describe("types", () => {
 	test("a model without a writable property should refuse every property in a write", async () => {
 		respond({ "@id": "/api/pages/1", "@type": "Page" });
 		type Page = { readonly id: number; readonly title: string };
-		const pages = entityServiceBuilder<Iri<"api/pages">, Page>(api, "/pages");
+		const pages = entityServiceBuilder<{ iri: Iri<"api/pages">; model: Page }>(
+			api,
+			"/pages",
+		);
 
 		const empty: WriteBody<Page> = {};
 		// @ts-expect-error a readonly property cannot be written
@@ -217,12 +603,12 @@ describe("types", () => {
 	test("generic code should name what a read resolves with", async () => {
 		respond({ "@id": "/api/users/1", name: "Alice" });
 		const load = <I extends AnyIri, T extends object>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 			id: IriId<I>,
 		): Promise<Item<Read<T>, I>> => service.get(id);
 
 		const user = await load(
-			entityServiceBuilder<UserIri, User>(api, "/users"),
+			entityServiceBuilder<{ iri: UserIri; model: User }>(api, "/users"),
 			1,
 		);
 		const company: CompanyIri = user.company;
@@ -232,7 +618,10 @@ describe("types", () => {
 
 	test("a model typed any should stay any", async () => {
 		respond({ member: [{ name: "Alice" }], totalItems: 1 });
-		const loose = entityServiceBuilder<UserIri, Loose>(api, "/users");
+		const loose = entityServiceBuilder<{ iri: UserIri; model: Loose }>(
+			api,
+			"/users",
+		);
 
 		const page = await api
 			.get<Collection<Loose>>("/users")
@@ -438,7 +827,10 @@ describe("types", () => {
 			tags: readonly string[];
 		};
 		type TaskIri = Iri<"api/tasks">;
-		const tasks = entityServiceBuilder<TaskIri, Task>(api, "/tasks");
+		const tasks = entityServiceBuilder<{ iri: TaskIri; model: Task }>(
+			api,
+			"/tasks",
+		);
 
 		const users = await api
 			.get<Users>("/users")
@@ -514,10 +906,11 @@ describe("types", () => {
 
 	test("a service on a partially paginated resource should have no total", async () => {
 		respond({ member: [], view: { next: "/api/users?page=2" } });
-		const logs = entityServiceBuilder<UserIri, User, { pagination: "partial" }>(
-			api,
-			"/users",
-		);
+		const logs = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			pagination: "partial";
+		}>(api, "/users");
 
 		const page = await logs.getAll();
 		const selected = await logs.getAll({ properties: ["name"] });
@@ -583,10 +976,10 @@ describe("types", () => {
 			Equal<WriteBody<{ sentAt: Date }>, { sentAt?: Date }>,
 		] = [true, true, true, true, true, true, true, true, true, true];
 		respond({ "@id": "/api/articles/1", "@type": "Article", slug: "hello" });
-		const articles = entityServiceBuilder<Iri<"api/articles">, Article>(
-			api,
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"api/articles">;
+			model: Article;
+		}>(api, "/articles");
 
 		await articles.create({
 			title: "Hello",
@@ -622,15 +1015,15 @@ describe("types", () => {
 	test("a property the API fills by default should not have to be sent", async () => {
 		type Article = { title: string; status: string; subtitle?: string };
 		respond({ "@id": "/api/articles/1", "@type": "Article", title: "Hello" });
-		const articles = entityServiceBuilder<Iri<"api/articles">, Article>(
-			api,
-			"/articles",
-		);
-		const strict = entityServiceBuilder<
-			Iri<"api/articles">,
-			Article,
-			{ body: WriteBody<Article> & { title: string } }
-		>(api, "/articles");
+		const articles = entityServiceBuilder<{
+			iri: Iri<"api/articles">;
+			model: Article;
+		}>(api, "/articles");
+		const strict = entityServiceBuilder<{
+			iri: Iri<"api/articles">;
+			model: Article;
+			body: WriteBody<Article> & { title: string };
+		}>(api, "/articles");
 
 		await articles.create({ title: "Hello" });
 		await articles.upsert({ title: "Hello" });
@@ -659,10 +1052,10 @@ describe("types", () => {
 		};
 		const check: Equal<ReplaceBody<Article>, Expected> = true;
 		respond({ "@id": "/api/articles/1", "@type": "Article", slug: "hello" });
-		const articles = entityServiceBuilder<Iri<"api/articles">, Article>(
-			api,
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"api/articles">;
+			model: Article;
+		}>(api, "/articles");
 		const address = { city: "Paris" };
 
 		await articles.replace(1, { title: "Hello", status: "published", address });
@@ -697,10 +1090,10 @@ describe("types", () => {
 			reviewers: [],
 			slug: "hello",
 		});
-		const articles = entityServiceBuilder<Iri<"api/articles">, Article>(
-			api,
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"api/articles">;
+			model: Article;
+		}>(api, "/articles");
 		const article = await articles.get(1);
 		const selected = await articles.get(1, {
 			properties: ["title", "author.name"],
@@ -765,7 +1158,10 @@ describe("types", () => {
 			title: "a",
 			data: {},
 		});
-		const docs = entityServiceBuilder<Iri<"api/docs">, Doc>(api, "/docs");
+		const docs = entityServiceBuilder<{ iri: Iri<"api/docs">; model: Doc }>(
+			api,
+			"/docs",
+		);
 		const doc = await docs.get(1);
 
 		await docs.create({ title: "a", data: { list: [1, { deep: null }] } });
@@ -785,10 +1181,10 @@ describe("types", () => {
 			members: (Owner | UserIri)[];
 		};
 		respond({ "@id": "/api/projects/1", "@type": "Project", name: "a" });
-		const projects = entityServiceBuilder<Iri<"api/projects">, Project>(
-			api,
-			"/projects",
-		);
+		const projects = entityServiceBuilder<{
+			iri: Iri<"api/projects">;
+			model: Project;
+		}>(api, "/projects");
 		const narrowed = await projects.get(1, {
 			properties: ["name", "owner.slug", "members.id"],
 		});
@@ -804,14 +1200,14 @@ describe("types", () => {
 			| { readonly id: number; kind: "square"; side: number };
 		type Tag = { id: string; label: string };
 		respond({ "@id": "/api/tags/a", "@type": "Tag", id: "a", label: "A" });
-		const shapes = entityServiceBuilder<Iri<"api/shapes">, Shape>(
-			api,
-			"/shapes",
-		);
-		const tags = entityServiceBuilder<Iri<"api/tags", string>, Tag>(
-			api,
-			"/tags",
-		);
+		const shapes = entityServiceBuilder<{
+			iri: Iri<"api/shapes">;
+			model: Shape;
+		}>(api, "/shapes");
+		const tags = entityServiceBuilder<{
+			iri: Iri<"api/tags", string>;
+			model: Tag;
+		}>(api, "/tags");
 		const many: WriteBody<Tag[]> = [{ label: "A" }, { id: "b" }];
 		const whole: ReplaceBody<Tag[]> = [{ id: "a", label: "A" }];
 		const order: ReplaceBody<{ lines: { sku: string; quantity: number }[] }> = {
@@ -845,10 +1241,10 @@ describe("types", () => {
 			"@type": "Article",
 			title: "Hello",
 		});
-		const articles = entityServiceBuilder<Iri<"api/articles", string>, Article>(
-			api,
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"api/articles", string>;
+			model: Article;
+		}>(api, "/articles");
 		const article = await articles.get("hello");
 
 		await articles.update(article);
@@ -869,10 +1265,10 @@ describe("types", () => {
 			owner: { readonly slug: string; name: string };
 		};
 		respond({ "@id": "/api/venues/1", "@type": "Venue", name: "a" });
-		const venues = entityServiceBuilder<Iri<"api/venues">, Venue>(
-			api,
-			"/venues",
-		);
+		const venues = entityServiceBuilder<{
+			iri: Iri<"api/venues">;
+			model: Venue;
+		}>(api, "/venues");
 		const narrowed = await venues.get(1, {
 			properties: ["name", "address.formatted", "owner.slug"],
 		});
@@ -905,10 +1301,10 @@ describe("types", () => {
 				{ "@id": "/api/shapes/1", "@type": "Shape", kind: "circle", radius: 2 },
 			],
 		});
-		const shapes = entityServiceBuilder<Iri<"api/shapes">, Shape>(
-			api,
-			"/shapes",
-		);
+		const shapes = entityServiceBuilder<{
+			iri: Iri<"api/shapes">;
+			model: Shape;
+		}>(api, "/shapes");
 		const [shape] = (await shapes.getAll()).member;
 		const selected = await shapes.getAll({ properties: ["kind", "radius"] });
 		const radius = shape?.kind === "circle" ? shape.radius : undefined;
@@ -938,7 +1334,10 @@ describe("types", () => {
 			schema: { "@context": string; "@type": string; name: string };
 		};
 		respond({ "@id": "/api/pages/1", "@type": "Page", title: "a" });
-		const pages = entityServiceBuilder<Iri<"api/pages">, Page>(api, "/pages");
+		const pages = entityServiceBuilder<{ iri: Iri<"api/pages">; model: Page }>(
+			api,
+			"/pages",
+		);
 
 		await pages.update(1, {
 			schema: {
@@ -953,12 +1352,15 @@ describe("types", () => {
 
 	test("generic code should take its bodies from the type of the service", async () => {
 		const patch = <I extends AnyIri, T extends object>(
-			service: EntityService<I, T>,
+			service: EntityService<{ iri: I; model: T }>,
 			id: IriId<I>,
-			body: Parameters<EntityService<I, T>["update"]>[1],
+			body: Parameters<EntityService<{ iri: I; model: T }>["update"]>[1],
 		) => service.update(id, body);
 		respond({ "@id": "/api/users/1", "@type": "User", name: "Bob" });
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 
 		const updated = await patch(users, 1, { name: "Bob" });
 		// @ts-expect-error the body is still the one of the resource
@@ -980,11 +1382,11 @@ describe("types", () => {
 
 	test("a service should take another body when it is given one", async () => {
 		respond({ "@id": "/api/users/1", "@type": "User", name: "Alice" });
-		const accounts = entityServiceBuilder<
-			UserIri,
-			User,
-			{ body: { name: string; plainPassword: string } }
-		>(api, "/users");
+		const accounts = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			body: { name: string; plainPassword: string };
+		}>(api, "/users");
 
 		await accounts.create({ name: "Alice", plainPassword: "secret" });
 		await accounts.update(1, { name: "Alice" });
@@ -994,11 +1396,12 @@ describe("types", () => {
 
 	test("a service without output should resolve its writes with null", async () => {
 		global.fetch = async () => new Response(null, { status: 204 });
-		const settings = entityServiceBuilder<
-			UserIri,
-			User,
-			{ output: false; body: { name: string } }
-		>(api, "/settings");
+		const settings = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			output: false;
+			body: { name: string };
+		}>(api, "/settings");
 
 		const created: null = await settings.create({ name: "Dark" });
 		const updated: null = await settings.update(1, { name: "Light" });
@@ -1009,10 +1412,11 @@ describe("types", () => {
 	test("a service should list its collection in the serialization it is given", async () => {
 		respond({ member: [], totalItems: 0 });
 		type Listed = { readonly id: number; name: string };
-		const users = entityServiceBuilder<UserIri, User, { collection: Listed }>(
-			api,
-			"/users",
-		);
+		const users = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			collection: Listed;
+		}>(api, "/users");
 
 		const page = await users.getAll();
 		const selected = await users.getAll({ properties: ["name"] });
@@ -1039,11 +1443,13 @@ describe("types", () => {
 
 	test("an option of the service should count when its key is optional", async () => {
 		global.fetch = async () => new Response(null, { status: 204 });
-		const settings = entityServiceBuilder<
-			UserIri,
-			User,
-			{ body?: { secret: string }; output?: false; pagination?: "partial" }
-		>(api, "/settings");
+		const settings = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			body?: { secret: string };
+			output?: false;
+			pagination?: "partial";
+		}>(api, "/settings");
 		const total = async () => {
 			const page = await settings.getAll();
 			// @ts-expect-error a partial collection has no total
@@ -1062,11 +1468,11 @@ describe("types", () => {
 
 	test("upsert should accept a body without an identifier yet", async () => {
 		respond({ "@id": "/api/users/1", "@type": "User", name: "Alice" });
-		const users = entityServiceBuilder<
-			UserIri,
-			User,
-			{ body: { name: string } }
-		>(api, "/users");
+		const users = entityServiceBuilder<{
+			iri: UserIri;
+			model: User;
+			body: { name: string };
+		}>(api, "/users");
 
 		await users.upsert({ name: "Alice" });
 		await users.upsert({ id: null, name: "Alice" });
@@ -1204,7 +1610,10 @@ describe("types", () => {
 			// @ts-expect-error the body was already given
 			.fetch({ name: "Bob" }, {});
 
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 		await users.get(1, { headers, properties: ["name"] });
 		await users.update(1, { name: "Alice" }, { headers });
 		await users.upsert({ "@id": "/api/users/1", name: "Alice" }, { headers });
@@ -1281,7 +1690,10 @@ describe("types", () => {
 		// @ts-expect-error a path is not an absolute IRI
 		const pathIri: OrderIri = "/api/orders/1";
 
-		const service = entityServiceBuilder<OrderIri, Order>(api, "/orders");
+		const service = entityServiceBuilder<{ iri: OrderIri; model: Order }>(
+			api,
+			"/orders",
+		);
 		await service.get(1);
 		await service.get(orderIri);
 		await service.get(networkPathIri);
@@ -1326,11 +1738,14 @@ describe("types", () => {
 			return new Response(JSON.stringify({}), { status: 200 });
 		};
 
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
-		const companies = entityServiceBuilder<
-			CompanyIri,
-			{ name: string; city: string }
-		>(api, "/companies");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
+		const companies = entityServiceBuilder<{
+			iri: CompanyIri;
+			model: { name: string; city: string };
+		}>(api, "/companies");
 
 		await users.get(1);
 		await users.get("/api/users/1");
@@ -1410,7 +1825,10 @@ describe("types", () => {
 			],
 			totalItems: 1,
 		});
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 		const named = <P extends SelectionPath<Users>[]>(...properties: P) =>
 			api
 				.get<Users>("/users")
@@ -1509,7 +1927,7 @@ describe("types", () => {
 				"Paris",
 				"Milky Way",
 				[
-					"?order[country.region.planet.star.name]=ASC&properties[]=city&properties[country][region][planet][star][galaxy][]=name",
+					"?order[country.region.planet.star.name]=asc&properties[]=city&properties[country][region][planet][star][galaxy][]=name",
 				],
 			],
 		);
@@ -1577,7 +1995,10 @@ describe("types", () => {
 			P extends SelectionPath<Embedded<T, I>>,
 		> = Selected<T, I, P>;
 		const labelOf = (user: UserLabel) => `${user.name} (${user.company.name})`;
-		const users = entityServiceBuilder<UserIri, User>(api, "/users");
+		const users = entityServiceBuilder<{ iri: UserIri; model: User }>(
+			api,
+			"/users",
+		);
 		const user = {
 			"@id": "/api/users/1",
 			"@type": "User",

@@ -3,19 +3,26 @@ import type {
 	AnyIri,
 	Collection,
 	EntityService,
+	EntityResource,
 	Fetcher,
 	IriId,
 	Item,
 	PropertyPath,
+	QueryFilter,
 	QueryOptions,
+	QuerySort,
 	Read,
 	Selected,
 	SelectionPath,
+	SortPath,
 } from "apiplatform-fetch-builder";
 
 import type { CompanyIri, Company } from "./types/company.ts";
 
-const companyServiceBuilder = entityServiceBuilder<CompanyIri, Company>;
+const companyServiceBuilder = entityServiceBuilder<{
+	iri: CompanyIri;
+	model: Company;
+}>;
 
 const companiesService = companyServiceBuilder(
 	fetchBuilder("https://your-api.com"),
@@ -104,6 +111,13 @@ const allActive = await companiesService.getAllPages({
 });
 console.log(`Fetched ${allActive.totalItems} companies`);
 
+// On another route of the collection, such as a sub-resource
+const subsidiaries = await companiesService.getAllPages({
+	from: `${created["@id"]}/subsidiaries`,
+	filters: [{ id: "exists", value: { ceo: true } }],
+});
+console.log(`Fetched ${subsidiaries.totalItems} subsidiaries`);
+
 // With progress reporting — return false to stop early
 const partial = await companiesService.getAllPages(
 	({ page, fetchedItems, totalItems, progressPercent }) => {
@@ -144,18 +158,52 @@ const listed = await list<Company, CompanyIri, ["name"]>(
 );
 console.log(listed.member.map(({ name }) => name));
 
-// The same for a service, with the type of what a read resolves with
-const load = <I extends AnyIri, T extends object>(
-	service: EntityService<I, T>,
-	id: IriId<I>,
-): Promise<Item<Read<T>, I>> => service.get(id);
+// The same for a service, with its options and the type of what a read resolves with
+const load = <R extends EntityResource>(
+	service: EntityService<R>,
+	id: IriId<R["iri"]>,
+): Promise<Item<Read<R["model"]>, R["iri"]>> => service.get(id);
 
 const loaded = await load(companiesService, 1);
 console.log(loaded.name);
 
+// A service declared with its filters and its sorting, as a generated file names them
+type CompanyFilters = { name?: string | string[]; exists?: { ceo?: boolean } };
+type CompanySort = "name";
+
+const checkedCompanies = entityServiceBuilder<{
+	iri: CompanyIri;
+	model: Company;
+	filters: CompanyFilters;
+	sortBy: CompanySort;
+}>(fetchBuilder("https://your-api.com"), "/companies");
+
+// A helper for any service takes its filters and its sorting from the type of that service
+const listPage = <R extends EntityResource>(
+	service: EntityService<R>,
+	{
+		filters,
+		sortBy,
+	}: Pick<
+		NonNullable<Parameters<EntityService<R>["getAll"]>[0]>,
+		"filters" | "sortBy"
+	>,
+	pageIndex: number,
+) => service.getAll({ filters, sortBy, pageIndex, pageSize: 20 });
+
+const ledCompanies = await listPage(
+	checkedCompanies,
+	{
+		filters: { exists: { ceo: true } },
+		sortBy: [{ id: "name", desc: false }],
+	},
+	0,
+);
+console.log((await load(checkedCompanies, 1)).name, ledCompanies.totalItems);
+
 // Generic code can use what a service reads, when the model declares it
 const names = async <I extends AnyIri, T extends { name: string }>(
-	service: EntityService<I, T>,
+	service: EntityService<{ iri: I; model: T }>,
 	id: IriId<I>,
 ): Promise<string[]> => {
 	const one = await service.get(id);
@@ -176,6 +224,18 @@ await companiesService.update(
 	{ signal: controller.signal },
 );
 console.log(cancellable.totalItems);
+
+// The entries of a query, built apart from the call: from the state of a table for instance
+const toFilters = (state: { id: string; value: string[] }[]): QueryFilter[] =>
+	state.filter(({ value }) => value.length > 0);
+const byName: QuerySort<SortPath<Collection<Company, CompanyIri>>>[] = [
+	{ id: "name", desc: false },
+];
+const searched = await companiesService.getAll({
+	filters: toFilters([{ id: "name", value: ["Acme", "Globex"] }]),
+	sortBy: byName,
+});
+console.log(searched.totalItems);
 
 // A name for a company reduced to some properties, wherever it was read
 type CompanyLabel = Selected<Company, CompanyIri, "name" | "ceo.email">;

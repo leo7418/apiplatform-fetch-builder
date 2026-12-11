@@ -4,11 +4,11 @@ import type { Collection, Item } from "apiplatform-fetch-builder";
 import type {
 	Company,
 	CompanyIri,
-	Task,
-	TaskIri,
-	TaskList,
+	CompanyResource,
+	TaskResource,
 	User,
 	UserIri,
+	UserResource,
 } from "./api-types.ts";
 
 // api-types.ts is written by: apiplatform-fetch-builder generate https://your-api.com/api .
@@ -36,8 +36,22 @@ console.log(
 	page.member.map((user) => `${user.name}: ${user.company?.name}`),
 );
 
-// The same resource through a service
-const users = entityServiceBuilder<UserIri, User>(api, "/users");
+// The same resource through a service, which takes the filters and the sorting the API documents
+const users = entityServiceBuilder<UserResource>(api, "/users");
+
+const employees = await users.getAllPages({
+	from: `${company["@id"]}/users`,
+	filters: { name: "Ada", id: { gt: 10 } },
+	sortBy: [{ id: "name", desc: false }],
+});
+
+// The same collection from the service of the company it is under
+const companies = entityServiceBuilder<CompanyResource>(api, "/companies");
+const colleagues = await companies
+	.sub(company["@id"], "users")
+	.getAll({ filters: { name: "Ada" } });
+
+console.log(employees.totalItems, colleagues.totalItems);
 
 const user = await users.create({
 	name: "Ada",
@@ -48,12 +62,13 @@ const user = await users.create({
 console.log(user.id);
 
 // A resource whose collection is serialized with less than its items
-const tasks = entityServiceBuilder<TaskIri, Task, { collection: TaskList }>(
-	api,
-	"/tasks",
-);
+const tasks = entityServiceBuilder<TaskResource>(api, "/tasks");
 
-const listed = await tasks.getAll({ pageSize: 10 });
+const listed = await tasks.getAll({
+	pageSize: 10,
+	filters: [{ id: "status", value: ["todo", "doing"] }],
+	sortBy: [{ id: "title", desc: false }],
+});
 const [first] = listed.member;
 const task = first && (await tasks.get(first.id));
 

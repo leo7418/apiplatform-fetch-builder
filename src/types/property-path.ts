@@ -58,3 +58,10 @@ type LongerPathOf<T> = T extends object
 
 /** A path that `properties` takes: one of `PropertyPath`, or a longer one under a property that holds an object. */
 export type SelectionPath<T> = PropertyPath<T> | LongerPathOf<SafeRoot<T>>;
+
+/** A name that `sortBy` takes when the sorting of the collection is not declared: a path of the resource, or any name for a type that is not one. */
+export type SortPath<T> = [PropertyPath<T>] extends [never]
+	? string
+	: T extends { "@type": string | string[] }
+		? SelectionPath<T>
+		: PropertyPath<T> | (string & {});

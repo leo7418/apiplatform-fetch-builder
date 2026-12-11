@@ -1,6 +1,10 @@
 import { ApiError } from "./api-error.ts";
-import { isObject, isPlainObject, last, toPath } from "./utils.ts";
-import type { PropertyPath, SelectionPath } from "../types/property-path.ts";
+import { isPlainObject, last, toPath } from "./utils.ts";
+import type {
+	PropertyPath,
+	SelectionPath,
+	SortPath,
+} from "../types/property-path.ts";
 import type { PropertyValue } from "../types/property-value.ts";
 
 type FetchMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -11,23 +15,88 @@ export type FetchOptions = Omit<RequestInit, "method" | "body">;
 
 type RequestOptions = FetchOptions & { body?: unknown };
 
+/** An object of filter values, sent as `name[key]`; its `null` and `undefined` entries are left out. */
+export type QueryFilterRecord = {
+	[key: string]: QueryFilterValue | Date | null | undefined;
+} & { "@id"?: never };
+
+/** Value of a filter: a scalar, a list of scalars or an object of values; the one a filter typed `T` takes when `T` is given. */
+export type QueryFilterValue<T = never> = [T] extends [never]
+	?
+			| string
+			| number
+			| boolean
+			| (string | number | boolean)[]
+			| QueryFilterRecord
+	: T extends readonly (infer Item)[]
+		? QueryFilterValue<Item>[]
+		: T extends object
+			? {
+					[Key in keyof T]?:
+						| QueryFilterValue<T[Key]>
+						| (string extends T[Key] ? Date : never)
+						| null
+						| undefined;
+				}
+			: T extends boolean
+				? T
+				: string extends T
+					? string | number
+					: number extends T
+						? string | number
+						: T;
+
+/** An entry of `filters`: of any name, or one of the filters of `Filters`, such as a generated `UserFilters`. */
+export type QueryFilter<Filters extends object = never> = [Filters] extends [
+	never,
+]
+	? { id: string; value: QueryFilterValue }
+	: {
+			[Name in keyof Filters & string]-?: {
+				id: Name;
+				value: QueryFilterValue<Exclude<Filters[Name], undefined>>;
+			};
+		}[keyof Filters & string];
+
+/** `filters` as an object, one property per filter: of any name, or of the filters of `Filters`; a `null` or `undefined` property is left out. */
+export type QueryFilters<Filters extends object = never> = [Filters] extends [
+	never,
+]
+	? {
+			[name: string]: QueryFilterValue | null | undefined;
+			// Keeps the entries of a list from being typed by the string index, which slows TypeScript 5.0
+			[index: number]:
+				| string
+				| number
+				| boolean
+				| (string | number | boolean)[]
+				| null
+				| undefined;
+			"@id"?: never;
+		}
+	: [keyof Filters] extends [never]
+		? { [name: string]: never }
+		: {
+				[Name in keyof Filters]?:
+					| QueryFilterValue<Exclude<Filters[Name], undefined>>
+					| null
+					| undefined;
+			} & ("length" extends keyof Filters
+				? { [Symbol.iterator]?: never }
+				: unknown);
+
+/** An entry of `sortBy`: of any name, or of one of the names of `Name`, such as a generated `UserSort`. */
+export type QuerySort<Name extends string = string> = {
+	id: Name;
+	desc: boolean;
+};
+
 type AnyQueryOptions = {
 	pagination?: boolean;
 	pageIndex?: number;
 	pageSize?: number;
-	sortBy?: { id: string; desc: boolean }[];
-	filters?: {
-		id: string;
-		value:
-			| string
-			| number
-			| boolean
-			| (string | number)[]
-			| Record<
-					string | number,
-					string | number | boolean | Date | null | undefined
-			  >;
-	}[];
+	sortBy?: QuerySort[];
+	filters?: QueryFilter[] | QueryFilters;
 	properties?: string[];
 };
 
@@ -35,28 +104,20 @@ export type QueryOptions<
 	Out extends object,
 	P extends SelectionPath<Out>[] | undefined,
 	Sorted extends object = Out,
+	Filters extends object = never,
+	Sort extends string = SortPath<Sorted>,
 > = {
-	sortBy?: {
-		id: [PropertyPath<Sorted>] extends [never]
-			? string
-			: Sorted extends { "@type": string | string[] }
-				? SelectionPath<Sorted>
-				: PropertyPath<Sorted> | (string & {});
-		desc: boolean;
-	}[];
-	filters?: {
-		/** A property path, or the name of any other filter (`exists`, a custom one). */
-		id: PropertyPath<Sorted> | (string & {});
-		value:
-			| string
-			| number
-			| boolean
-			| (string | number)[]
-			| Record<
-					string | number,
-					string | number | boolean | Date | null | undefined
-			  >;
-	}[];
+	sortBy?: QuerySort<Sort>[] | undefined;
+	filters?:
+		| ([Filters] extends [never]
+				? {
+						/** A property path, or the name of any other filter (`exists`, a custom one). */
+						id: PropertyPath<Sorted> | (string & {});
+						value: QueryFilterValue;
+					}
+				: QueryFilter<Filters>)[]
+		| QueryFilters<Filters>
+		| undefined;
 	properties?: P;
 } & (
 	| {
@@ -216,6 +277,36 @@ const parseErrorBody = (text: string): unknown => {
 	}
 };
 
+const appendFilter = (
+	searchParams: URLSearchParams,
+	name: string,
+	value: QueryFilterValue,
+) => {
+	if (Array.isArray(value)) {
+		value.forEach((item) => {
+			if (!["string", "number", "boolean"].includes(typeof item)) {
+				throw new TypeError(`Unsupported filter value: "${name}[]"`);
+			}
+			searchParams.append(`${name}[]`, item.toString());
+		});
+	} else if (typeof value === "object") {
+		if (!isPlainObject(value)) {
+			throw new TypeError(`Unsupported filter value: "${name}"`);
+		}
+		Object.keys(value).forEach((key) => {
+			assertSafeKey(key, "filter sub-key");
+			const nested = value[key];
+			if (nested instanceof Date) {
+				searchParams.append(`${name}[${key}]`, nested.toISOString());
+			} else if (nested != null) {
+				appendFilter(searchParams, `${name}[${key}]`, nested);
+			}
+		});
+	} else {
+		searchParams.append(name, value.toString());
+	}
+};
+
 const buildQuery = ({
 	pagination,
 	pageIndex,
@@ -238,34 +329,20 @@ const buildQuery = ({
 
 	sortBy.forEach(({ id, desc }) => {
 		assertSafeKey(id, "sortBy");
-		searchParams.append(`order[${id}]`, desc ? "DESC" : "ASC");
+		searchParams.append(`order[${id}]`, desc ? "desc" : "asc");
 	});
 
-	filters.forEach(({ id, value }) => {
-		assertSafeKey(id, "filter");
-		if (Array.isArray(value)) {
-			value.forEach((subValue) =>
-				searchParams.append(`${id}[]`, subValue.toString()),
+	if (!Array.isArray(filters) && !isPlainObject(filters)) {
+		throw new TypeError("Unsupported filters");
+	}
+	const entries = Array.isArray(filters)
+		? filters
+		: Object.entries(filters).flatMap(([id, value]) =>
+				value == null ? [] : [{ id, value }],
 			);
-		} else if (isObject(value)) {
-			if (!isPlainObject(value)) {
-				throw new TypeError(`Unsupported filter value: "${id}"`);
-			}
-			Object.keys(value).forEach((subId) => {
-				assertSafeKey(subId, "filter sub-key");
-				const subValue = value[subId];
-				if (subValue != null) {
-					searchParams.append(
-						`${id}[${subId}]`,
-						subValue instanceof Date
-							? subValue.toISOString()
-							: subValue.toString(),
-					);
-				}
-			});
-		} else {
-			searchParams.append(id, value.toString());
-		}
+	entries.forEach(({ id, value }) => {
+		assertSafeKey(id, "filter");
+		appendFilter(searchParams, id, value);
 	});
 
 	properties.forEach((property) => {

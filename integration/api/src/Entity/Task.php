@@ -2,6 +2,8 @@
 
 namespace App\Entity;
 
+use ApiPlatform\Doctrine\Orm\Filter\OrderFilter;
+use ApiPlatform\Doctrine\Orm\Filter\SearchFilter;
 use ApiPlatform\Metadata\ApiFilter;
 use ApiPlatform\Metadata\ApiResource;
 use ApiPlatform\Metadata\Delete;
@@ -20,6 +22,8 @@ use Symfony\Component\Validator\Constraints as Assert;
 #[ORM\Entity]
 #[ApiResource(operations: [new GetCollection(normalizationContext: ['groups' => ['task:list']]), new Post(), new Get(), new Put(), new Patch(), new Delete()])]
 #[ApiFilter(PropertyFilter::class)]
+#[ApiFilter(SearchFilter::class, properties: ['status' => 'exact'])]
+#[ApiFilter(OrderFilter::class, properties: ['title'])]
 class Task
 {
     #[ORM\Id]

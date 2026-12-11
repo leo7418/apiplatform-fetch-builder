@@ -14,7 +14,7 @@
 - **Typed requests** — the type of the response follows the request: `properties` narrows it to what was selected
 - **Builder pattern** — chainable `.withQuery()`, `.withHeaders()`, `.withBody()`
 - **API Platform conventions** — pagination, sorting, filtering, property selection, with or without the `hydra:` prefix
-- **`entityServiceBuilder`** — typed CRUD for one resource: `create`, `get`, `getAll`, `getAllPages`, `update`, `replace`, `upsert`, `delete`, with the body of the writes deduced from the model
+- **`entityServiceBuilder`** — typed CRUD for one resource: `create`, `get`, `getAll`, `getAllPages`, `update`, `replace`, `upsert`, `delete`, with the body of the writes deduced from the model, and `sub` for the resources read under an item
 - **Authentication** — headers resolved before each request, and one shared refresh when the API answers 401
 - **Security** — a URL on another origin is refused and a redirect is not followed, so the headers never leave the API; safe key assertions on filter/sort ids
 - **No dependency, no bundler required** — pure ESM on top of the native `fetch`
@@ -77,7 +77,7 @@ const page = await api
 console.log(page.totalItems, page.member.map((user) => user.name)); // `email` was not selected: it is not in the type
 
 // A CRUD service for one resource
-const users = entityServiceBuilder<Iri<"users">, User>(api, "/users");
+const users = entityServiceBuilder<{ iri: Iri<"users">; model: User }>(api, "/users");
 const user = await users.get(1);
 await users.update(user["@id"], { name: "Bob" });
 ```
@@ -251,7 +251,7 @@ type User = {
   readonly createdAt: string;
 };
 
-const userService = entityServiceBuilder<UserIri, User>(
+const userService = entityServiceBuilder<{ iri: UserIri; model: User }>(
   fetchBuilder("https://api.example.com"),
   "/users"
 );
@@ -281,11 +281,15 @@ const filtered = await userService.getAll({
   sortBy: [{ id: "name", desc: false }],
 });
 
+// Get the collection on another route that returns the same resource
+const colleagues = await userService.getAll({ from: "/me/colleagues" });
+
 // Get all pages (auto-pagination)
 const everything = await userService.getAllPages();
 
-// With filters
+// With filters, as a list of entries or as an object
 const active = await userService.getAllPages({ filters: [{ id: "status", value: "active" }] });
+const paused = await userService.getAllPages({ filters: { status: "paused", team } }); // `team` is left out while it is undefined
 
 // With progress callback — return false to stop early
 const partial2 = await userService.getAllPages(({ fetchedItems, totalItems, progressPercent }) => {
@@ -347,7 +351,7 @@ Nothing else is changed before sending, apart from `id` and the JSON-LD keys of 
 
 API Platform leaves out a property whose value is `null`, so `nickname?: string` is what it sends by default. With `skip_null_values: false` in the normalization context of the API, the property is always present and `nickname: string | null` is the exact type.
 
-When the body cannot be deduced, for a property that is only written (a password), give it in the options of the service: `entityServiceBuilder<UserIri, User, { body: UserBody }>`. The same option requires a property at compile time: `{ body: WriteBody<User> & { email: string } }`. A given body stands for both deduced ones: `replace` takes it as it is, without the properties `ReplaceBody` would require.
+When the body cannot be deduced, for a property that is only written (a password), give it in the type of the service: `entityServiceBuilder<{ iri: UserIri; model: User; body: UserBody }>`. The same key requires a property at compile time: `{ body: WriteBody<User> & { email: string } }`. A given body stands for both deduced ones: `replace` takes it as it is, without the properties `ReplaceBody` would require.
 
 ### `entityServiceBuilder` initialization
 
@@ -372,7 +376,7 @@ The models can be written from the documentation of the API instead of by hand:
 npx apiplatform-fetch-builder generate https://api.example.com/api src
 ```
 
-The command reads the OpenAPI and the Hydra documentation of a running API and writes `src/api-types.ts`, or the file itself when the output ends with `.ts`, `.mts` or `.cts`. For each resource, it writes the IRI type and the model that `entityServiceBuilder<UserIri, User>` expects:
+The command reads the OpenAPI and the Hydra documentation of a running API and writes `src/api-types.ts`, or the file itself when the output ends with `.ts`, `.mts` or `.cts`. For each resource, it writes the IRI type, the model, and the `UserResource` type that brings them together for `entityServiceBuilder<UserResource>`:
 
 | In the documentation | In the model |
 |----------------------|--------------|
@@ -382,12 +386,11 @@ The command reads the OpenAPI and the Hydra documentation of a running API and w
 | A relation that the serialization groups embed | `Embedded<{ name: string }, CompanyIri>`, with the embedded properties |
 | An enumeration | The union of its values |
 | A property that is only written, such as a password | Not in the model: a `UserBody` type is written next to it, for the `body` option of the service |
-| A route that returns a resource in another serialization than its item, such as a collection with groups of its own | A model named after the resource and the groups of that serialization, such as `UserList` for `user:list`, with the routes that return it in its comment |
-| A write route of its own that takes the resource with other groups, such as `POST /register` | A body named after the resource and those groups, such as `AccountRegisterBody`, with the routes that take it in its comment. What the documentation requires is required, unless a `PATCH` takes the body too |
+| A route that returns a resource in another serialization than its item, such as a collection with groups of its own | A model named after that route, such as `UserList` for the collection of the resource and `CompanyUser` for `/companies/{companyId}/users`, with the routes that return it in its comment |
+| A write route of its own that takes the resource with other groups, such as `POST /register` | A body named after that route, such as `AccountRegisterBody`, with the routes that take it in its comment. What the documentation requires is required, unless a `PATCH` takes the body too |
 | An object that is not a resource: a DTO, what a custom operation takes or returns | A plain type under its own name, such as `TaskStats`, without an IRI, with the routes that use it in its comment. Two of them that share a name take the one of their resource and their groups: `UserStats`, `TaskStats` |
 
 ```ts
-// As a service: entityServiceBuilder<UserIri, User, { body: UserBody; collection: UserList }>(api, "/api/users")
 export type UserIri = Iri<"api/users">;
 export type User = {
   readonly id: number;
@@ -397,32 +400,99 @@ export type User = {
 export type UserBody = WriteBody<User> & {
   plainPassword?: string;
 };
-/** Returned by GET /api/companies/{companyId}/employees, GET /api/users. */
+/** Returned by GET /api/users. */
 export type UserList = {
   readonly id: number;
   name: string;
 };
+/** Returned by GET /api/companies/{companyId}/employees. */
+export type UserCompanyEmployees = UserList;
 /** Taken by POST /api/register. */
 export type UserRegisterBody = {
   email: string;
   plainPassword: string;
   locale?: string;
 };
+export type UserFilters = {
+  name?: string;
+};
+export type UserSort = "name";
+// As a service: entityServiceBuilder<UserResource>(api, "/api/users")
+export type UserResource = {
+  iri: UserIri;
+  model: User;
+  body: UserBody;
+  collection: UserList;
+  filters: UserFilters;
+  sortBy: UserSort;
+};
+// As a service: entityServiceBuilder<CompanyResource>(api, "/api/companies").sub(companyId, "employees")
+export type UserCompanyEmployeesResource = {
+  iri: UserIri;
+  model: User;
+  collection: UserCompanyEmployees;
+  filters: UserFilters;
+  sortBy: UserSort;
+};
 
-const users = entityServiceBuilder<UserIri, User, { body: UserBody; collection: UserList }>(api, "/api/users");
-const employees = await api.get<Collection<UserList, UserIri>>("/api/companies/1/employees").fetch();
+const users = entityServiceBuilder<UserResource>(api, "/api/users");
+const companies = entityServiceBuilder<CompanyResource>(api, "/api/companies"); // its `children` hold `employees: UserCompanyEmployeesResource`
+const employees = await companies.sub(1, "employees").getAll();
 const registered = await api.post<Item<User, UserIri>, UserRegisterBody>("/api/register").fetch({ email, plainPassword });
 ```
 
-The model of a resource is the one of its item, read on its shortest route when it has several, `/users/{id}` rather than `/admin/users/{id}`, and on the one that has writes when two are as short. The types of a resource follow each other under a comment that declares its service on the path of that route, with the `body`, `collection` and `output` options it needs; `{ pagination: "partial" }` is added by hand, since the documentation of a partial collection is the same as any other. The comment of every other model gives the routes that return it, to type them with `fetchBuilder` or with a service of their own. A few rules name these models and bodies:
+The model of a resource is the one of its item, read on its shortest route when it has several, `/users/{id}` rather than `/admin/users/{id}`, and on the one that has writes when two are as short. The types of a resource follow each other and end with its `UserResource` type, written after the types it names, which holds what its service needs, the `body`, `collection`, `filters`, `sortBy` and `output` of the resource, and whose comment declares that service: on the path of the route, through `sub` from the service of the resource whose `children` list the route, or on a template such as `` `/api/depots/${depotId}/shipments` `` for a route under a placeholder that no resource type lists, which does not compile until the placeholder is given; `pagination: "partial"` is added by hand, `UserResource & { pagination: "partial" }` or `"UserResource.pagination": "\"partial\""` in the `types` of the config file, since the documentation of a partial collection is the same as any other. The resource type of a route whose items are read there too takes their model, `AdminUserResource` with `model: AdminUser`. The comment of every other model gives the routes that return it, to type them with `fetchBuilder` or with a service of their own. A few rules name these models and bodies:
 
-- The name of the resource, in the singular or as its path spells it, and the validation groups are left out of the groups: `user:list`, `users:list` and `user_list` all give `UserList`.
-- A serialization without group is named `UserFull`, and a name that is already taken gets a number, the resource's own routes coming first: `TodoList2` when `TodoList` is a resource.
-- Two routes share a type when they return or take the same properties, or the same serialization groups and property names whatever their validation groups, which API Platform folds into the schema of each operation; a route that takes what the standard writes take gets none.
+- Another serialization of the collection of the resource is `UserList`, and what its `POST` or its `PUT` and `PATCH` return is `UserCreated` or `UserUpdated`. A model or a body of any other route is named after that route: its segments in order, the collection of a resource under the name of that resource, and the name of the resource first when the route does not hold its collection. `/companies/{companyId}/users` gives `CompanyUser`, `/admin/users` gives `AdminUser`, `/tickets/{id}/raw` gives `TicketRaw`, `/companies/{companyId}/employees` gives `UserCompanyEmployees` and `POST /register` gives `AccountRegisterBody`. A segment that is no resource is written as it is, or in the singular its placeholder gives: `DepotShipment` for `/depots/{depotId}/shipments`.
+- Two routes share a type when they return or take the same properties, or the same serialization groups and property names whatever their validation groups, which API Platform folds into the schema of each operation; a route that takes what the standard writes take gets none. The first route declares the type and each other one is an alias of it, `export type MeBlogPost = BlogPostList`, so that a name follows its route when the API changes.
+- A collection route that has a type of its own, a model, the model of its items, a body, its filters or its sorting, gets a resource type of its own, `UserCompanyEmployeesResource`, which takes the rest from the resource, with the comment that declares its service; its `output` is the one of the writes of the route when it has some. A route that shares everything gets none, and is read with `from`. A collection route one segment under an item is listed in `children`, by that segment, for `companies.sub(1, "employees")`: in the type of the route the item is read on, `AdminUserResource` for `/admin/users/{userId}/tasks`. Where that route has no type of its own, or the collection is deeper, it is read with `from` or through a service built on its path.
+- A name that is taken puts the name of the resource first, `UserCompany` when `CompanyUser` is a class of the API. When that one is taken too, the serialization groups name the type, `UserMade` for `user:made` and `UserFull` without group, and a number comes last: `TodoList2` when `TodoList` is a resource.
 
-In collection members and relations, API Platform writes the IRI of the item route the class declares first, and an item read on another of its routes carries the URL of that route: the IRI type of a class with several item routes accepts all of them, such as `Iri<"products"> | Iri<"admin/products">`. A model of another route is the model of a service of its own, `entityServiceBuilder<PageIri, PageReadAdmin>(api, "/admin/pages")`, whose writes are the ones of that route. Such a service reaches its route with an id, `get(member.id)` or `update(member.id, body)`: an IRI, or an item sent back with its `@id`, goes to the route of the IRI.
+In collection members and relations, API Platform writes the IRI of the item route the class declares first, and an item read on another of its routes carries the URL of that route: the IRI type of a class with several item routes accepts all of them, such as `Iri<"products"> | Iri<"admin/products">`. A model of another route is the model of a service of its own, `entityServiceBuilder<AdminPageResource>(api, "/admin/pages")`, whose writes are the ones of that route. Such a service reaches its route with an id, `get(member.id)` or `update(member.id, body)`: an IRI, or an item sent back with its `@id`, goes to the route of the IRI.
 
 A class without an item route is read on its collection, the one under the fewest other resources when it has several, or on a creation route when it has none. API Platform builds its IRIs on a route of its own, which it documents nowhere and which follows none of these paths: the IRI type of such a class accepts any path, `Iri<string, string | number>`.
+
+The query parameters that the documentation lists on the collections of a resource give two more types: its filters by name, with the value each one takes, and the names its collections are sorted by. A service declared with them refuses any other name in `getAll` and `getAllPages`, where the API would answer with a collection that is not filtered or not sorted:
+
+```ts
+export type BookFilters = {
+  isbn?: string | string[];
+  publishedAt?: {
+    before?: string;
+    after?: string;
+  };
+  exists?: {
+    subtitle?: boolean;
+  };
+  format?: "hardcover" | "paperback";
+};
+export type BookSort = "title" | "shelf.name";
+// As a service: entityServiceBuilder<BookResource>(api, "/api/books")
+export type BookResource = {
+  iri: BookIri;
+  model: Book;
+  filters: BookFilters;
+  sortBy: BookSort;
+};
+
+const books = entityServiceBuilder<BookResource>(api, "/api/books");
+
+await books.getAll({
+  filters: { publishedAt: { after: new Date("2020-01-01") }, exists: { subtitle: true } },
+  sortBy: [{ id: "title", desc: false }],
+});
+await books.getAll({ filters: [{ id: "format", value: "paperback" }] }); // the same filters, as a list of entries
+await books.getAll({ filters: { isbm: "9780000000000" } }); // compile error: not a filter
+await books.getAll({ sortBy: [{ id: "isbn", desc: false }] }); // compile error: not sorted by it
+```
+
+- `isbn` and `isbn[]` are one filter that takes a value or a list of them, `publishedAt[after]` a filter that takes an object, and `order[title]` a name of the sorting. The parameters that `QueryOptions` sends itself, the pagination and `properties`, are left out, as is a name the client refuses to send.
+- A boolean, an enumeration, the keys of an object and the choice between a value and a list are checked. Where the documentation says a string or a number, the service takes either, since both are sent the same way, and a `Date` under a key.
+- Every resource that has a collection gets both types, `{}` and `never` when its documentation lists no filter or no sorting: a service declared with them then takes none.
+- Routes that document the same parameters share their types, whose comment names them when there are several: a route that takes the filters of the collection is typed by the resource type itself, in `children` when it is under an item, or read through the same service with `from`. A route that documents other parameters gets types of its own, named and commented after that route, such as `CompanyBookFilters` for `/companies/{companyId}/books`, which the resource type of that route holds.
+- Where the API takes more than it documents, a list on a search that is not exact or a custom filter whose `getDescription()` returns nothing, add it where the service is declared, `BookResource & { filters: { title?: string | string[]; secretLabel?: string } }`; a name of the sorting replaces the key instead, `Omit<BookResource, "sortBy"> & { sortBy: BookSort | "isbn" }`, since two unions of names would intersect to nothing. The `types` of the file given with `--config` can also rewrite a filter that exists: `"BookFilters.title": "string | string[]"`. A variable typed `BookFilters` holds what the documentation says; `QueryFilters<BookFilters>` is what the service takes, a `Date` under a key included.
+
+Both keys can be written by hand too, as a map of filters and a union of names. A service declared without them takes any filter name and sorts by the paths of its model, as before, and so does `fetchBuilder`.
 
 On an API that keeps the `hydra:` prefix, the generated file declares it, as described under [`hydra:` prefix](#hydra-prefix).
 
@@ -436,7 +506,7 @@ Given with the URL of an API, `--hydra` replaces its Hydra documentation.
 
 A few things depend on what the API documents:
 
-- A resource whose item route is under another one is written with the path of its parent in its IRI, such as ``Iri<`companies/${string}/employees`>``. A sub-resource whose resource also has a path of its own needs nothing more than the model of that resource.
+- A resource whose item route is under another one is written with the path of its parent in its IRI, such as ``Iri<`companies/${string}/employees`>``, and its service line is the `sub` call on the service of that parent, `entityServiceBuilder<CompanyResource>(api, "/api/companies").sub(companyId, "employees")`, or a template that holds the placeholder when no resource type lists the route. A sub-resource whose resource also has a path of its own needs nothing more than the types of that resource: it is listed in the `children` of its parent, for `sub`, or read by the service of the resource with `from` when no type lists it.
 - A model describes a resource as its own routes return it. Reached through a relation of another resource, it can be serialized differently: with `properties: ["assignee.company"]` on a task, `company` comes as an IRI even when the model of `User` declares it embedded.
 - A route that answers plain JSON only, such as one declared with `outputFormats: ['json']`, has a model whose relations carry no `@id`, and its comment says so: read it with `.withHeaders({ Accept: "application/json" })`.
 - A route that returns another class than its resource, declared with `output`, answers with an `@id` that API Platform makes up, such as `/.well-known/genid/…`: the IRI type of the resource describes its routes, not that `@id`, and a service reaches such an item by its `id`.
@@ -464,8 +534,8 @@ npx apiplatform-fetch-builder generate https://api.example.com/api src --config 
 ```
 
 - `rename` gives a generated type a new name, which the whole file then uses.
-- `types` writes by hand the type of a generated type, or of a property: `UserRegisterBody.locale`, or `User.settings.locale` through nested objects, where an array or a map adds nothing to the path. The type replaces everything after the colon, `null` included, and can use the generated types and `Iri`, `AnyIri`, `Embedded` and `WriteBody`, or any other type through an inline import, `import("./roles").Role`. The property stays optional or `readonly` when it was, and a `?` after it makes it optional.
-- `skip` leaves a generated type or a property out of the file. A type that a kept type uses cannot be left out: the command names the properties that use it, such as `Task.assignee`, to leave them out too or to write them by hand.
+- `types` writes by hand the type of a generated type, or of a property: `UserRegisterBody.locale`, or `User.settings.locale` through nested objects, where an array or a map adds nothing to the path; a key of a resource type is one too, `UserResource.pagination`, or `CompanyResource.children.employees`, which also adds a child the command does not list. The type replaces everything after the colon, `null` included, and can use the generated types and `Iri`, `AnyIri`, `Embedded` and `WriteBody`, or any other type through an inline import, `import("./roles").Role`. The property stays optional or `readonly` when it was, and a `?` after it makes it optional.
+- `skip` leaves a generated type or a property out of the file. A type that a kept type uses cannot be left out: the command names the properties that use it, such as `Task.assignee`, to leave them out too or to write them by hand. A resource type is the exception: it loses the key or the child whose type is left out, and is left out itself with its model or its IRI type.
 - `types` and `skip` take the generated names or the new ones, and a name that is both is the generated one. A name or a property that the generated file does not have stops the command, so that a change never stops applying silently when the API changes; so does a change made twice, such as a property both written by hand and left out.
 
 API Platform leaves the null values out of its responses, hence the optional properties. For an API that returns them, because some or all of its resources set `skip_null_values` to `false`, `--keep-null-values` writes every nullable property as `note?: string | null`:
@@ -561,17 +631,19 @@ controller.abort(); // `pending` and `listed` reject with an AbortError
 | `pagination` | `boolean` | Enables or disables pagination. Ignored unless the API allows it (`pagination_client_enabled`); a resource with `strictQueryParameterValidation` answers 400 instead |
 | `pageIndex` | `number` | 0-based page index |
 | `pageSize` | `number` | Items per page. Ignored unless the API allows it (`pagination_client_items_per_page`); a resource with `strictQueryParameterValidation` answers 400 instead |
-| `sortBy` | `{ id: SelectionPath, desc: boolean }[]` | Sort fields (type-safe) |
-| `filters` | `{ id: PropertyPath \| string, value: ... }[]` | Filters: property paths are suggested, any other filter name (`exists`, a custom one) is accepted. An array is sent as one `name[]` parameter per value, so an empty array does not filter. A date goes in a record, as the date filter of API Platform expects: `{ after: date }`, `{ before: date }`; it is sent as an ISO string, and a bound that is `null` or `undefined` is left out |
+| `sortBy` | `QuerySort[]`: `{ id: SortPath, desc: boolean }` | Sort fields (type-safe), sent as `order[name]=asc` or `desc` |
+| `filters` | `QueryFilter[]`: `{ id: PropertyPath \| string, value: ... }`, or an object | Filters: property paths are suggested, any other filter name (`exists`, a custom one) is accepted. An object holds one property per filter, `{ status: "active", exists: { email: true } }`, and its `null` and `undefined` properties are left out. On a service that checks its filters, an object typed with any name, such as a `Record<string, string>`, still passes: TypeScript takes it for any set of optional properties. An array is sent as one `name[]` parameter per value, so an empty array does not filter. A record is sent as one `name[key]` parameter per entry, and an entry can be an array or a record in turn: `{ team: ["/teams/1"] }` under `owner` is sent as `owner[team][]`. A date goes in a record, as the date filter of API Platform expects: `{ after: date }`, `{ before: date }`; it is sent as an ISO string, and an entry that is `null` or `undefined` is left out |
 | `properties` | `SelectionPath[]` | Partial response selection. Ignored by a resource that does not declare the property filter; a resource with `strictQueryParameterValidation` answers 400 instead |
 
 Only the options that are set are sent; the API defaults apply to the others.
 
-Type a collection with `Collection<T, I>`, or with `PartialCollection<T, I>` when the resource uses partial pagination, which has no `totalItems`. With `entityServiceBuilder`, the third type argument describes the resource: `{ pagination: "partial" }` types `getAll()` as a `PartialCollection`, `{ output: false }` types `create`, `update`, `replace` and `upsert` as resolving with `null`, for a resource whose writes return no content, and `{ collection: UserList }` types the members of `getAll()` and `getAllPages()` with a model of their own, for a collection the API serializes with other groups than an item: `properties` then takes the paths of that model, while `sortBy` and `filters` take the ones of the item too.
+`QueryFilters`, `QueryFilter`, `QuerySort` and `QueryFilterValue` name the object of `filters`, one of its entries, an entry of `sortBy` and the value of a filter, for the code that builds them apart from the call. `QueryFilters<UserFilters>`, `QueryFilter<UserFilters>[]` and `QuerySort<UserSort>[]` are what a service declared with the [generated](#generating-the-models) `UserFilters` and `UserSort` takes, and `QueryFilters` or `QueryFilter[]` hold any name, for a service or a request that takes any. An object suits filters written by hand, a list of entries the state of a table. A sort is always checked, against those names or against the paths of the model, `QuerySort<SortPath<Collection<User, UserIri>>>`: one built from a free string, the state of a table for instance, has to be narrowed to them first.
+
+Type a collection with `Collection<T, I>`, or with `PartialCollection<T, I>` when the resource uses partial pagination, which has no `totalItems`. With `entityServiceBuilder`, the type argument describes the resource, its `iri` and its `model` first, then what it needs among `pagination`, `output`, `body`, `collection`, `filters`, `sortBy` and `children`: `pagination: "partial"` types `getAll()` as a `PartialCollection`, `output: false` types `create`, `update`, `replace` and `upsert` as resolving with `null`, for a resource whose writes return no content, and `collection: UserList` types the members of `getAll()` and `getAllPages()` with a model of their own, for a collection the API serializes with other groups than an item: `properties` then takes the paths of that model, while `sortBy` and `filters` take the ones of the item too. `filters: UserFilters` and `sortBy: UserSort` restrict `filters` and `sortBy` to the names of those two types, which the [`generate` command](#generating-the-models) writes: `{}` and `never` stand for a collection that takes no filter and no sorting. A key outside this list is ignored: a misspelt `filter` leaves the filters open. Without a type argument, a service takes any body, any filter and any segment in `sub`, and resolves with plain resources: its type is `EntityService<AnyResource>`.
 
 ```ts
-const logs = entityServiceBuilder<LogIri, Log, { pagination: "partial" }>(api, "/logs");
-const users = entityServiceBuilder<UserIri, User, { collection: UserList }>(api, "/users");
+const logs = entityServiceBuilder<{ iri: LogIri; model: Log; pagination: "partial" }>(api, "/logs");
+const users = entityServiceBuilder<{ iri: UserIri; model: User; collection: UserList }>(api, "/users");
 ```
 
 `properties` narrows the type of the response, whether it is typed as an `Item`, a `Collection`, a plain object or an array of them. A selected property stays optional or `readonly` as the model declares it, and the way a relation is declared tells how the API serializes it:
@@ -596,15 +668,41 @@ A route that serializes a resource in another way is typed with its own model. W
 |--------|-------------|
 | `create(body, options?)` | POST — creates a new resource. The body is sent without the JSON-LD keys and with its embedded resources as IRIs; an `id` is kept, for identifiers generated by the client, unless it is the one of the `@id` the body carries, as in a copied item |
 | `get(idOrIri, query?)` | GET — fetches a single resource |
-| `getAll(query?)` | GET — fetches the collection (one page) |
+| `getAll(query?)` | GET — fetches the collection (one page). `from` reads it on another route |
 | `getAllPages(onProgress?)` | GET — fetches all pages, concatenates members. Follows the `next` link of each page, so page, partial and cursor pagination all work. `onProgress` can return `false` to stop early, before any item is read when it does so on page 0. Pages of 100 items are requested unless `pageSize` is given; a resource that refuses the parameter is read with its own page size |
-| `getAllPages(query, onProgress?)` | Same with filters/sorting/pageSize |
+| `getAllPages(query, onProgress?)` | Same with filters/sorting/pageSize, and with `from` |
 | `update(idOrIri, body, options?)` or `update(bodyWithId)` | PATCH — the body is sent without `id` and the JSON-LD keys (`@id`, `@type`, `@context`), and with its embedded resources as IRIs. The body follows the [model of the resource](#model-of-a-resource): every property is optional, a relation is its IRI, and naming a `readonly` property is a compile error |
 | `replace(idOrIri, body, options?)` or `replace(bodyWithId)` | PUT — same rule for the body, except that every property that is not nullable is required, since a standard `PUT` resets what is left out. API Platform 4 and later do not expose `PUT` by default: the resource has to declare the operation |
 | `upsert(body, options?)` | POST if there is no id (absent, `null` or empty, or an `@id` the API generated without an `id`), PATCH if `@id` or `id` is present |
 | `delete(idOrIri, options?)` | DELETE |
+| `sub(idOrIri, segment)` | Service of a resource read under an item of this one: `companies.sub(1, "users")` works on `/companies/1/users`. The resource type lists them under `children` |
 
 An identifier is URL-encoded into the path of the resource; an IRI is requested as it is.
+
+A resource is often read on more than one route. `sub` suits a collection under an item, which the generated file lists in `children`; `from` suits any other route that returns the resource with the same model and the same parameters, such as `/me/colleagues`; a route that has types of its own and is under no item, such as `/admin/users`, has a service built on its path.
+
+`getAll` and `getAllPages` read the path of the service, unless `from` gives them another one. The response is typed like the collection of the service, with the same `properties`, `sortBy` and `filters`, so `from` suits a route that returns the same model and takes the same parameters.
+
+```ts
+const colleagues = await userService.getAll({ from: "/me/colleagues", properties: ["name"] });
+const everyColleague = await userService.getAllPages({ from: "/me/colleagues" });
+```
+
+A resource that declares what is read under its items gives their services itself, typed by the resource type of each one, with its own model, filters and sorting. `sub` takes the identifier or the IRI of the item, and a segment that `children` lists:
+
+```ts
+type CompanyResource = { iri: CompanyIri; model: Company; children: { users: UserResource } };
+const companies = entityServiceBuilder<CompanyResource>(api, "/companies");
+
+const employees = await companies.sub(company["@id"], "users").getAll({ properties: ["name"] });
+await companies.sub(1, "users").create({ name: "Alice", email: "alice@example.com" });
+```
+
+A service returned by `sub`, like one built on the path of a route such as `/admin/users`, lists and creates there. Its `get(id)`, `update(id, body)` and `delete(id)` build their path under it too: where the API has no such route, an item is reached by its IRI, or through the service of its resource, which also takes the body and returns the answer of the item routes. A child typed by the type of its resource, `users: UserResource` here, is a service of that resource like any other, so it also takes the segments that type lists, whether the API has those routes under it or not.
+
+```ts
+const admins = entityServiceBuilder<{ iri: UserIri; model: AdminUser }>(api, "/admin/users");
+```
 
 The methods take the options of `fetch()`, such as `signal` and `headers`. A read takes them next to its query, `getAll({ pageSize: 20, signal })`, and `getAllPages` sends them with every page; a write and `delete` take them as their last argument, `update(1, body, { signal })`. `update(bodyWithId)` and `replace(bodyWithId)` take none: `upsert(bodyWithId, options)` sends the same `PATCH` with options, and a `PUT` takes them with its id.
 
@@ -648,29 +746,43 @@ labelOf(await userService.get(1, { properties: ["name", "email", "company.name"]
 
 ### Wrapping a service in generic code
 
-Inside a function that is generic over the model, the bodies deduced from it are not resolved yet, so a `WriteBody<T>` cannot be passed to `update`, `replace` or `upsert`. Take the parameters from the type of the service instead:
+A function that takes any service is generic over its resource type. Inside it, the bodies deduced from the model are not resolved yet, so a `WriteBody<T>` cannot be passed to `update`, `replace` or `upsert`. Take the parameters from the type of the service instead:
 
 ```ts
-import type { AnyIri, EntityService, IriId } from "apiplatform-fetch-builder";
+import type { EntityResource, EntityService, IriId } from "apiplatform-fetch-builder";
 
-const patch = <I extends AnyIri, T extends object>(
-  service: EntityService<I, T>,
-  id: IriId<I>,
-  body: Parameters<EntityService<I, T>["update"]>[1],
-) => service.update(id, body);
+const patch = <R extends EntityResource>(
+  service: EntityService<R>,
+  id: IriId<R["iri"]>,
+  body: Parameters<EntityService<R>["update"]>[1],
+): ReturnType<EntityService<R>["update"]> => service.update(id, body);
 
 await patch(userService, 1, { name: "Bob" });
 ```
+
+The same goes for a query: the filters and the sorting of the service are not known there, so a filter named inside the function does not compile. Take them from the type of the service, and each caller is checked against the names of the service it gives. A list hook or a table helper takes these two and builds the rest of the query itself:
+
+```ts
+const listPage = <R extends EntityResource>(
+  service: EntityService<R>,
+  { filters, sortBy }: Pick<NonNullable<Parameters<EntityService<R>["getAll"]>[0]>, "filters" | "sortBy">,
+  pageIndex: number,
+) => service.getAll({ filters, sortBy, pageIndex, pageSize: 20 });
+
+await listPage(userService, { filters: { name: "Bob" }, sortBy: [{ id: "name", desc: false }] }, 0);
+```
+
+A selection is not passed that way: the response of such a function is typed without it. The function below is generic over the selection instead.
 
 What a service reads is not `Item<T, I>` there either, since its relations are read as their IRIs. Leave the return type to be inferred, or name it with `Read<T>`, the model as it is read without a selection, in `Item<Read<T>, I>` and `Collection<Read<T>, I>`:
 
 ```ts
 import type { Item, Read } from "apiplatform-fetch-builder";
 
-const load = <I extends AnyIri, T extends object>(
-  service: EntityService<I, T>,
-  id: IriId<I>,
-): Promise<Item<Read<T>, I>> => service.get(id);
+const load = <R extends EntityResource>(
+  service: EntityService<R>,
+  id: IriId<R["iri"]>,
+): Promise<Item<Read<R["model"]>, R["iri"]>> => service.get(id);
 ```
 
 A function can be generic over the selection too, to add the properties of its caller to its own:

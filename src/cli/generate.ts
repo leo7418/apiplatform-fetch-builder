@@ -20,7 +20,7 @@ type Schema = {
 type Content = { content?: Record<string, { schema?: Schema }> };
 
 type Operation = {
-	parameters?: { name?: string }[];
+	parameters?: { name?: string; in?: string; schema?: Schema }[];
 	requestBody?: Content;
 	responses?: Record<string, Content>;
 };
@@ -52,6 +52,15 @@ type Resource = Route & { name: string; routes: Route[] };
 
 type Variant = { resource: Resource; schema: Schema; routes: string[] };
 
+type Filter = {
+	values: { schema: Schema; listed: boolean }[];
+	keys: Map<string, Filter>;
+};
+
+type Query = { filters: Filter; sorts: Set<string> };
+
+type Listing = { route: string; query: Query };
+
 /** Changes to the generated file, for an API whose documentation cannot change. */
 export type Config = {
 	/** New name of a generated type, by the name the command gives it */
@@ -81,9 +90,49 @@ type Context = {
 	sent?: "partial" | "required" | "typed";
 };
 
-type Declaration = { name: string; comment?: string; type: () => string };
+type Declaration = {
+	name: string;
+	comment?: string | (() => string);
+	type: () => string;
+	isWritten?: () => boolean;
+};
+
+type Service = {
+	name: string;
+	path: string;
+	at: string;
+	isWritten: () => boolean;
+	hasChildren: () => boolean;
+	children: () => Map<string, string>;
+};
 
 const ITEM_PATH = /^\/(.+)\/\{([^/{}]+)\}$/;
+
+const QUERY_NAME = /^([\w.-]+)((?:\[[\w.-]+\])*)(\[\])?$/;
+
+const QUERY_OPTIONS =
+	/^(?:page|itemsPerPage|pagination|properties(?:\[.*)?\[\])$/;
+
+const RESOURCE_KEYS = [
+	"iri",
+	"model",
+	"body",
+	"collection",
+	"filters",
+	"sortBy",
+	"output",
+	"pagination",
+	"children",
+];
+
+const WRITTEN: Record<string, string | undefined> = {
+	POST: "Created",
+	PUT: "Updated",
+	PATCH: "Updated",
+};
+
+const SCALAR_TYPE =
+	/^(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|string|number|boolean|unknown)$/;
 
 const NAMES =
 	/\/\*[\s\S]*?\*\/|\/\/(?! As a service: )[^\n]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?<![\p{ID_Continue}$]|(?<!\.)\.)[\p{ID_Start}_$][\p{ID_Continue}$]*(?![\p{ID_Continue}$]|\??:)/gu;
@@ -232,6 +281,61 @@ const variantName = (resource: Resource, groups: string) => {
 	return `${resource.name}${suffix}`;
 };
 
+const routeName = (
+	resource: Resource,
+	route: string,
+	{ resources, aliases }: Pick<Context, "resources" | "aliases">,
+	resourceFirst = false,
+) => {
+	const own = resource.collection.split("/");
+	const twins = [...aliases]
+		.filter(([, stem]) => stem === resource.name)
+		.map(([twin]) => twin.toLowerCase());
+	const isOwn = (segment: string) =>
+		segment === own[own.length - 1] ||
+		twins.some((twin) =>
+			segment
+				.toLowerCase()
+				.replace(/[^a-z\d]/g, "")
+				.startsWith(twin),
+		);
+	const spelled = (text: string) => text.toLowerCase().replace(/[^a-z\d]/g, "");
+	const parts = route
+		.replace(/^\S+ /, "")
+		.split("/")
+		.flatMap((segment, index, segments) => {
+			if (
+				!segment ||
+				segment.includes("{") ||
+				(!isOwn(segment) && own.includes(segment))
+			) {
+				return [];
+			}
+			const [, key = ""] =
+				/^\{(.+)(?:Id|_id)\}$/.exec(segments[index + 1] ?? "") ?? [];
+			const singular =
+				key && spelled(segment).startsWith(spelled(key).replace(/y$/, ""));
+			return [
+				isOwn(segment)
+					? resource.name
+					: ([...resources.values()].find(
+							({ collection }) => collection.split("/").pop() === segment,
+						)?.name ??
+						((singular ? key : segment).match(WORDS) ?? [])
+							.map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+							.join("")),
+			];
+		});
+	const others = parts.filter((part) => part !== resource.name).join("");
+	const name =
+		parts.includes(resource.name) || others.startsWith(resource.name)
+			? parts.join("")
+			: `${resource.name}${others}`;
+	return !resourceFirst && /^[\p{ID_Start}_$]/u.test(name)
+		? name
+		: `${resource.name}${others}`;
+};
+
 const resourceName = (
 	name: string | undefined,
 	aliases: Map<string, string>,
@@ -296,6 +400,14 @@ const membersOf = (collection: Schema | undefined) =>
 		.map((properties) => properties?.member ?? properties?.["hydra:member"])
 		.find(Boolean)?.items;
 
+const hasOutput = (writing: (Operation | undefined)[]) =>
+	!writing.some((operation) => operation?.responses?.["204"]) ||
+	writing.some(
+		(operation) =>
+			schemaOf(operation?.responses?.["200"]) ??
+			schemaOf(operation?.responses?.["201"]),
+	);
+
 const readResources = (
 	document: OpenApiDocument,
 	aliases: Map<string, string>,
@@ -307,13 +419,6 @@ const readResources = (
 	const base = server && !server.includes("{") ? `/${server}` : "";
 	const resources = new Map<string, Resource>();
 	const paths = Object.entries(document.paths ?? {});
-	const hasOutput = (writing: (Operation | undefined)[]) =>
-		!writing.some((operation) => operation?.responses?.["204"]) ||
-		writing.some(
-			(operation) =>
-				schemaOf(operation?.responses?.["200"]) ??
-				schemaOf(operation?.responses?.["201"]),
-		);
 	const items = paths.flatMap(([path, item]): (Route & { name: string })[] => {
 		const [, prefix, identifier] = ITEM_PATH.exec(path) ?? [];
 		const read = schemaOf(item.get?.responses?.["200"]);
@@ -687,12 +792,96 @@ const modelOf = (
 
 const comment = (text: string) => `/** ${text.replaceAll("*/", "*\\/")} */`;
 
+const readQuery = (operation: Operation): Query => {
+	const query: Query = {
+		filters: { values: [], keys: new Map() },
+		sorts: new Set(),
+	};
+	(operation.parameters ?? []).forEach(({ name, in: place, schema = {} }) => {
+		const [, root, keys = "", listed] =
+			(place === "query" && QUERY_NAME.exec(name ?? "")) || [];
+		const path = keys.slice(1, -1).split("][").filter(Boolean);
+		if (
+			!root ||
+			QUERY_OPTIONS.test(name ?? "") ||
+			[root, ...path].some((part) => part in Object.prototype)
+		) {
+			return;
+		}
+		if (root === "order" && path.length === 1 && !listed) {
+			query.sorts.add(path[0]);
+			return;
+		}
+		const filter = [root, ...path].reduce((parent, name) => {
+			const child: Filter = parent.keys.get(name) ?? {
+				values: [],
+				keys: new Map(),
+			};
+			parent.keys.set(name, child);
+			return child;
+		}, query.filters);
+		filter.values.push({ schema, listed: Boolean(listed) });
+	});
+	return query;
+};
+
+const alternativesOf = (type: string) => {
+	const parts = type.split(" | ");
+	return parts.every((part) => SCALAR_TYPE.test(part)) ? parts : [type];
+};
+
+const filterType = (
+	filter: Filter,
+	owner: string,
+	name: string,
+	context: Context,
+): string => {
+	const values = filter.values.map(({ schema, listed }) => {
+		const written = typeOf(schema, owner, name, {
+			...context,
+			path: undefined,
+		});
+		const type = written === "unknown" ? "string" : written;
+		const { type: kind } = context.schemas[schemaName(schema) ?? ""] ?? schema;
+		return !listed || [kind].flat().includes("array")
+			? type
+			: `${type.includes(" ") ? `(${type})` : type}[]`;
+	});
+	const lines = [...filter.keys]
+		.filter(([property]) => !isSkipped(context, pathOf(context, property)))
+		.flatMap(([property, nested]) => {
+			const path = pathOf(context, property);
+			const type = noteUses(
+				context,
+				path,
+				givenAt(context, path)?.type ??
+					filterType(nested, owner, name || property, { ...context, path }),
+			);
+			return type ? [`${key(property)}?: ${type};`] : [];
+		});
+	return [
+		...new Set(values.flatMap(alternativesOf)),
+		...(lines.length ? [`{\n\t${indent(lines.join("\n"))}\n}`] : []),
+	].join(" | ");
+};
+
+const sortedFilter = (filter: Filter): Filter => ({
+	values: [...filter.values].sort((a, b) =>
+		JSON.stringify(a) < JSON.stringify(b) ? -1 : 1,
+	),
+	keys: new Map(
+		[...filter.keys]
+			.sort(([a], [b]) => (a < b ? -1 : 1))
+			.map(([name, nested]) => [name, sortedFilter(nested)]),
+	),
+});
+
 const byPath = (routes: string[]) =>
 	[...routes].sort((a, b) =>
 		a.split(" ").reverse().join() < b.split(" ").reverse().join() ? -1 : 1,
 	);
 
-/** Writes the IRI type and the model of every resource an API Platform application documents, with the body of its writes when it cannot be deduced, a model for each other serialization its routes return and a body for each write route of its own, then the other objects its operations take or return. */
+/** Writes the IRI type and the model of every resource an API Platform application documents, with the body of its writes when it cannot be deduced, a model for each other serialization its routes return, a body for each write route of its own and the filters and sorts of its collections, then the other objects its operations take or return. */
 export const generateTypes = (
 	openApi: OpenApiDocument,
 	hydraDocument?: HydraDocument,
@@ -888,33 +1077,172 @@ export const generateTypes = (
 			),
 		]),
 	);
-	const name = (found: Map<string, Variant>, suffix: string) =>
-		[...found.values()]
+	const name = (found: Map<string, Variant>, suffix: string) => {
+		const drafts = [...found.values()]
 			.map((variant) => {
 				const { resource, routes } = variant;
-				const own = routes.some(
-					(route) =>
-						route === `GET ${resource.collection}` ||
-						route === `GET ${resource.item}`,
+				const groups = `${variantName(resource, groupsOf(variant.schema))}${suffix}`;
+				const families = new Map<string, string[]>();
+				byPath(routes).forEach((route) => {
+					const [family, second] = [false, true]
+						.map((first) => routeName(resource, route, context, first))
+						.filter((candidate) => !context.resources.has(candidate));
+					const base =
+						!suffix && route === `GET ${resource.collection}`
+							? `${resource.name}List`
+							: !family || family === resource.name
+								? !suffix && WRITTEN[route.split(" ")[0]]
+									? `${resource.name}${WRITTEN[route.split(" ")[0]]}`
+									: groups
+								: `${second && context.taken.has(`${family}${suffix}`) ? second : family}${suffix}`;
+					families.set(base, [...(families.get(base) ?? []), route]);
+				});
+				const [first, ...rest] = [...families].sort(
+					([a], [b]) =>
+						Number(b === `${resource.name}List`) -
+						Number(a === `${resource.name}List`),
 				);
-				return {
-					variant,
-					order: `${variantName(resource, groupsOf(variant.schema))}${suffix} ${own ? 0 : 1} ${routes[0]}`,
-				};
+				return { variant, groups, first, rest };
 			})
-			.sort((a, b) => (a.order < b.order ? -1 : 1))
-			.map(({ variant, order }) => ({
-				name: reserve(order.split(" ")[0]),
+			.sort((a, b) =>
+				`${a.first[0]} ${a.first[1][0]}` < `${b.first[0]} ${b.first[1][0]}`
+					? -1
+					: 1,
+			)
+			.map(({ variant, groups, first: [base, routes], rest }) => ({
 				variant,
+				routes,
+				rest,
+				name: reserve(context.taken.has(base) ? groups : base),
 			}));
+		return drafts
+			.map(({ rest, ...draft }) => ({
+				...draft,
+				aliases: rest
+					.filter(([alias]) => !context.taken.has(alias))
+					.map(([alias, routes]) => ({ name: reserve(alias), routes })),
+			}))
+			.sort((a, b) => (a.name < b.name ? -1 : 1));
+	};
+	const listings = new Map<string, { resource: Resource; routes: Listing[] }>();
+	Object.entries(openApi.paths ?? {}).forEach(([path, { get }]) => {
+		const members = schemaName(membersOf(schemaOf(get?.responses?.["200"])));
+		const type = members
+			?.replace(/-.*$/, "")
+			.split(".")
+			.filter((part) => !FORMATS.includes(part))
+			.pop();
+		const owner = context.resources.get(resourceName(members, aliases) ?? "");
+		const resource =
+			owner?.collection === path
+				? owner
+				: context.resources.get(aliases.get(type ?? "") ?? type ?? "");
+		if (get && resource) {
+			const { routes } = listings.get(resource.name) ?? { routes: [] };
+			listings.set(resource.name, {
+				resource,
+				routes: [...routes, { route: `GET ${path}`, query: readQuery(get) }],
+			});
+		}
+	});
+	const listed = [...listings.values()].sort((a, b) =>
+		a.resource.name < b.resource.name ? -1 : 1,
+	);
+	const firsts = new Map(
+		listed.flatMap(({ resource }) =>
+			["Filters", "Sort"].map((suffix) => [
+				`${resource.name} ${suffix}`,
+				reserve(`${resource.name}${suffix}`),
+			]),
+		),
+	);
+	const descriptions = new Map(
+		[...context.resources.keys()]
+			.sort()
+			.map((resource) => [resource, reserve(`${resource}Resource`)]),
+	);
 	const named = name(variants, "");
 	const taken = name(inputs, "Body");
+	const queried = new Map(
+		listed.map(({ resource, routes }) => {
+			const { name } = resource;
+			const own = `GET ${resource.collection}`;
+			const order = byPath(routes.map(({ route }) => route));
+			const rank = ({ route }: Listing) =>
+				route === own ? -1 : order.indexOf(route);
+			const grouped = (suffix: string, signature: (query: Query) => string) => {
+				const groups = new Map<string, { routes: string[]; query: Query }>();
+				[...routes]
+					.sort((a, b) => rank(a) - rank(b))
+					.forEach(({ route, query }) => {
+						const id = signature(query);
+						const group = groups.get(id) ?? { routes: [], query };
+						groups.set(id, { ...group, routes: [...group.routes, route] });
+					});
+				return [...groups.values()].map((group, index) => {
+					if (!index) {
+						return {
+							query: group.query,
+							name: firsts.get(`${name} ${suffix}`) ?? name,
+							routes:
+								group.routes.join() === own
+									? undefined
+									: group.routes.join(", "),
+							list: group.routes,
+							aliases: [],
+						};
+					}
+					const families = new Map<string, string[]>();
+					group.routes.forEach((route) => {
+						const family =
+							[false, true]
+								.map((first) => routeName(resource, route, context, first))
+								.find(
+									(candidate) =>
+										candidate !== name &&
+										!context.resources.has(candidate) &&
+										!context.taken.has(`${candidate}${suffix}`),
+								) ??
+							variantName(
+								resource,
+								route
+									.split("/")
+									.filter(
+										(segment) =>
+											!segment.includes("{") &&
+											!own.split("/").includes(segment),
+									)
+									.join("_"),
+							);
+						families.set(family, [...(families.get(family) ?? []), route]);
+					});
+					const [first, ...rest] = [...families].map(([family, routes]) => ({
+						name: reserve(`${family}${suffix}`),
+						routes: routes.join(", "),
+						list: routes,
+					}));
+					return { query: group.query, ...first, aliases: rest };
+				});
+			};
+			return [
+				name,
+				{
+					filters: grouped("Filters", ({ filters }) =>
+						filterType(sortedFilter(filters), name, "", context),
+					),
+					sorts: grouped("Sort", ({ sorts }) => [...sorts].sort().join()),
+				},
+			] as const;
+		}),
+	);
 	[
 		...named,
 		...objects.map((object) => ({ ...object, variant: object })),
 	].forEach(({ name, variant }) =>
 		context.names.set(schemaName(variant.schema) ?? name, name),
 	);
+	const served = new Map<string, Service>();
+	const pattern = (path: string) => path.replace(/\{[^}]+\}/g, "{}");
 	const models = [...context.resources.values()]
 		.sort((a, b) => (a.name < b.name ? -1 : 1))
 		.map((resource) => {
@@ -964,16 +1292,213 @@ export const generateTypes = (
 			);
 			const isKept = (name: string | undefined) =>
 				name !== undefined && !context.skipped.has(name);
-			const service = () => {
-				const options = [
-					isKept(body) && `body: ${body}`,
-					listed && isKept(listed.name) && `collection: ${listed.name}`,
-					!resource.output && "output: false",
-				].filter(Boolean);
-				return isKept(resource.name) && isKept(iriOf(resource.name))
-					? `// As a service: entityServiceBuilder<${iriOf(resource.name)}, ${resource.name}${options.length ? `, { ${options.join("; ")} }` : ""}>(api, ${JSON.stringify(`/${resource.path}`)})\n`
-					: "";
+			const query = queried.get(resource.name);
+			const own = [query?.filters[0].name, query?.sorts[0].name];
+			const typed = [
+				others.flatMap((model) => [
+					{ name: model.name, list: model.routes },
+					...model.aliases.map((alias) => ({ ...alias, list: alias.routes })),
+				]),
+				...[query?.filters, query?.sorts].map((groups) =>
+					(groups ?? []).slice(1).flatMap((group) => [group, ...group.aliases]),
+				),
+			];
+			const root = `/${resource.path}`.slice(0, -resource.collection.length);
+			const service = (
+				name: string,
+				path: string,
+				model = resource.name,
+			): Service => {
+				const at = pattern(path.slice(root.length));
+				const item = `${at}/{}/`;
+				const isItem = resource.routes.some(
+					(route) => route.item && `${pattern(route.item)}/` === item,
+				);
+				const under = () =>
+					[...served]
+						.sort(([a], [b]) => (a < b ? -1 : 1))
+						.flatMap(([other, child]): [string, Service][] => {
+							const segment = other.slice(item.length);
+							return isItem &&
+								other.startsWith(item) &&
+								/^[^/{}]+$/.test(segment)
+								? [[segment, child]]
+								: [];
+						});
+				return {
+					name,
+					path,
+					at,
+					isWritten: () =>
+						isKept(name) && isKept(model) && isKept(iriOf(resource.name)),
+					hasChildren: () => under().length > 0,
+					children: () => {
+						const prefix = `${name}.children.`;
+						const listed = new Map<string, Service | undefined>(under());
+						[...context.given.keys()]
+							.filter((given) => given.startsWith(prefix))
+							.map((given) => given.slice(prefix.length))
+							.filter((segment) => /^[^/{}.]+$/.test(segment))
+							.sort()
+							.forEach((segment) => listed.set(segment, listed.get(segment)));
+						return new Map(
+							[...listed].flatMap(([segment, child]): [string, string][] => {
+								const option = `${prefix}${segment}`;
+								if (isSkipped(context, option)) {
+									return [];
+								}
+								const given = givenAt(context, option);
+								const type = given?.type ?? (child?.isWritten() && child.name);
+								return type
+									? [
+											[
+												segment,
+												`${key(segment)}${given?.optional ? "?" : ""}: ${type};`,
+											],
+										]
+									: [];
+							}),
+						);
+					},
+				};
 			};
+			const call = ({ name, path }: Service): string => {
+				const [, above = "", id = "", segment = ""] =
+					/^(.*)\/\{([^/{}]+)\}\/([^/{}]+)$/.exec(path) ?? [];
+				const at = pattern(above.slice(root.length));
+				const parent = served.get(at);
+				const listing = `${parent?.name}.children`;
+				const variable = (placeholder: string) => {
+					const word = placeholder
+						.replace(/\W/g, "_")
+						.replace(/^[A-Z]/, (letter) => letter.toLowerCase())
+						.replace(/^\d/, "_$&");
+					return /^[a-z]+$/.test(word) && word !== "id" ? `${word}Id` : word;
+				};
+				if (
+					parent?.at === at &&
+					parent.isWritten() &&
+					!context.skipped.has(listing) &&
+					![parent.name, listing, `${listing}.${segment}`].some((given) =>
+						context.given.has(given),
+					) &&
+					parent.children().has(segment)
+				) {
+					return `${call(parent)}.sub(${variable(id)}, ${JSON.stringify(segment)})`;
+				}
+				const literal = path.includes("{")
+					? `\`${path
+							.replace(/[`\\]/g, "\\$&")
+							.replace(
+								/\{([^}]+)\}/g,
+								(_, placeholder: string) => `\${${variable(placeholder)}}`,
+							)}\``
+					: JSON.stringify(path);
+				return `entityServiceBuilder<${name}>(api, ${literal})`;
+			};
+			const described = (
+				one: Service,
+				options: () => [string, string | false | undefined][],
+			): Declaration => ({
+				name: one.name,
+				comment: () => `// As a service: ${call(one)}`,
+				isWritten: one.isWritten,
+				type: () => {
+					const listing = `${one.name}.children`;
+					const children =
+						context.given.has(listing) || context.skipped.has(listing)
+							? []
+							: [...one.children().values()];
+					const written = new Map([
+						...options().flatMap(([option, type]): [string, string][] =>
+							type && isKept(type) ? [[option, type]] : [],
+						),
+						...(children.length
+							? [["children", `{\n\t\t${children.join("\n\t\t")}\n\t}`]]
+							: []),
+					] as [string, string][]);
+					const lines = RESOURCE_KEYS.flatMap((option) => {
+						const path = `${one.name}.${option}`;
+						const isLeftOut =
+							!/^(iri|model)$/.test(option) &&
+							(written.has(option) ||
+								(option === "children" && one.hasChildren())) &&
+							isSkipped(context, path);
+						if (
+							isLeftOut ||
+							(!written.has(option) && !context.given.has(path))
+						) {
+							return [];
+						}
+						const given = givenAt(context, path);
+						return [
+							`${option}${given?.optional ? "?" : ""}: ${given?.type ?? written.get(option)};`,
+						];
+					});
+					return `{\n\t${lines.join("\n\t")}\n}`;
+				},
+			});
+			const main = service(
+				descriptions.get(resource.name) ?? resource.name,
+				`/${resource.path}`,
+			);
+			const families = (query?.filters ?? [])
+				.flatMap((group) =>
+					[group, ...group.aliases].flatMap(({ list }) => list),
+				)
+				.flatMap((route) => {
+					const [model, filters, sorting] = typed.map(
+						(types) => types.find(({ list }) => list.includes(route))?.name,
+					);
+					const at = route.replace(/^\S+ /, "");
+					const sent = taken
+						.filter(({ variant }) => variant.resource === resource)
+						.flatMap((input) => [input, ...input.aliases])
+						.find(({ routes }) => routes.includes(`POST ${at}`))?.name;
+					const path = pattern(at);
+					const single = typed[0].find(({ list }) =>
+						list.some(
+							(other) => pattern(other.replace(/^GET /, "")) === `${path}/{}`,
+						),
+					)?.name;
+					const base =
+						model ??
+						filters?.replace(/Filters\d*$/, "") ??
+						sorting?.replace(/Sort\d*$/, "") ??
+						sent?.replace(/Body\d*$/, "") ??
+						single;
+					if (base === undefined || route === `GET ${resource.collection}`) {
+						served.set(path, main);
+						return [];
+					}
+					const item = single ?? resource.name;
+					const members = model ?? resource.name;
+					const child = service(
+						reserve(`${base}Resource`),
+						`${root}${at}`,
+						item,
+					);
+					served.set(path, child);
+					const [, one] =
+						Object.entries(openApi.paths ?? {}).find(
+							([other]) => pattern(other) === `${path}/{}`,
+						) ?? [];
+					const writing = [openApi.paths?.[at]?.post, one?.put, one?.patch];
+					const output = writing.some(Boolean)
+						? hasOutput(writing)
+						: resource.output;
+					return [
+						described(child, () => [
+							["iri", iriOf(resource.name)],
+							["model", item],
+							["body", sent ?? body],
+							["collection", members !== item && members],
+							["filters", filters ?? own[0]],
+							["sortBy", sorting ?? own[1]],
+							["output", !output && "false"],
+						]),
+					];
+				});
 			const declarations: Declaration[] = [
 				{
 					name: iriOf(resource.name),
@@ -1005,48 +1530,114 @@ export const generateTypes = (
 							},
 						]
 					: []),
-				...others.map(({ name, variant }) => ({
-					name,
-					comment: comment(
-						`Returned${isLinked(schemaName(variant.schema)) ? "" : " in plain JSON"} by ${variant.routes.join(", ")}.`,
-					),
-					type: () =>
-						modelOf(
-							resource,
-							variant.schema,
-							{
-								...context,
-								selectable: scoped.selectable && !groupsOf(variant.schema),
-								path: name,
-							},
-							returning(variant.schema, variant.routes),
+				...others.flatMap(({ name, variant, routes, aliases }) => {
+					const returned = (by: string[]) =>
+						comment(
+							`Returned${isLinked(schemaName(variant.schema)) ? "" : " in plain JSON"} by ${by.join(", ")}.`,
+						);
+					return [
+						{
 							name,
-						),
-				})),
+							comment: returned(routes),
+							type: () =>
+								modelOf(
+									resource,
+									variant.schema,
+									{
+										...context,
+										selectable: scoped.selectable && !groupsOf(variant.schema),
+										path: name,
+									},
+									returning(variant.schema, variant.routes),
+									name,
+								),
+						},
+						...aliases.map((alias) => ({
+							name: alias.name,
+							comment: returned(alias.routes),
+							type: () => name,
+						})),
+					];
+				}),
 				...taken
 					.filter(({ variant }) => variant.resource === resource)
-					.map(({ name, variant }) => ({
-						name,
-						comment: comment(`Taken by ${variant.routes.join(", ")}.`),
-						type: () =>
-							sentObject(
-								resource.name,
-								Object.entries(propertiesOf(variant.schema, context)),
-								requiredOf(variant.schema, context),
-								{
+					.flatMap(({ name, variant, routes, aliases }) => [
+						{
+							name,
+							comment: comment(`Taken by ${routes.join(", ")}.`),
+							type: () =>
+								sentObject(
+									resource.name,
+									Object.entries(propertiesOf(variant.schema, context)),
+									requiredOf(variant.schema, context),
+									{
+										...context,
+										sent: variant.routes.every((route) =>
+											/^(POST|PUT) /.test(route),
+										)
+											? "required"
+											: "partial",
+										stack: [schemaName(variant.schema) ?? name],
+										path: name,
+									},
+								),
+						},
+						...aliases.map((alias) => ({
+							name: alias.name,
+							comment: comment(`Taken by ${alias.routes.join(", ")}.`),
+							type: () => name,
+						})),
+					]),
+				...(query?.filters ?? []).flatMap(
+					({ name, routes, query, aliases }) => [
+						{
+							name,
+							...(routes && { comment: comment(`Filters of ${routes}.`) }),
+							type: () =>
+								filterType(query.filters, resource.name, "", {
 									...context,
-									sent: variant.routes.every((route) =>
-										/^(POST|PUT) /.test(route),
-									)
-										? "required"
-										: "partial",
-									stack: [schemaName(variant.schema) ?? name],
 									path: name,
-								},
-							),
+								}) || "{}",
+						},
+						...aliases.map((alias) => ({
+							name: alias.name,
+							comment: comment(`Filters of ${alias.routes}.`),
+							type: () => name,
+						})),
+					],
+				),
+				...(query?.sorts ?? []).flatMap(({ name, routes, query, aliases }) => [
+					{
+						name,
+						...(routes && { comment: comment(`Sorting of ${routes}.`) }),
+						type: () => {
+							const names = [...query.sorts].map((sort) =>
+								JSON.stringify(sort),
+							);
+							const union = names.join(" | ") || "never";
+							return `export type ${name} = ${union};`.length <= 80
+								? union
+								: `\n\t| ${names.join("\n\t| ")}`;
+						},
+					},
+					...aliases.map((alias) => ({
+						name: alias.name,
+						comment: comment(`Sorting of ${alias.routes}.`),
+						type: () => name,
 					})),
+				]),
+				described(main, () => [
+					["iri", iriOf(resource.name)],
+					["model", resource.name],
+					["body", body],
+					["collection", listed?.name],
+					["filters", own[0]],
+					["sortBy", own[1]],
+					["output", !resource.output && "false"],
+				]),
+				...families,
 			];
-			return { service, declarations };
+			return { declarations };
 		});
 	const plain = objects.map(
 		({ name, type, schema, returned, taken }): Declaration => {
@@ -1115,19 +1706,19 @@ export const generateTypes = (
 	skips.forEach((path) => context.skipped.add(path));
 	const declare = ({ name, comment, type }: Declaration) => {
 		const written = givenAt(context, name)?.type ?? type();
-		return `${comment ? `${comment}\n` : ""}export type ${name} =${written.startsWith("\n") ? "" : " "}${written};`;
+		const heading = typeof comment === "function" ? comment() : comment;
+		return `${heading ? `${heading}\n` : ""}export type ${name} =${written.startsWith("\n") ? "" : " "}${written};`;
 	};
 	const blocks = [
 		...models,
-		...plain.map((declaration) => ({
-			service: () => "",
-			declarations: [declaration],
-		})),
+		...plain.map((declaration) => ({ declarations: [declaration] })),
 	]
-		.map(({ service, declarations }) => ({
-			service: service(),
+		.map(({ declarations }) => ({
 			declarations: declarations
-				.filter(({ name }) => !context.skipped.has(name))
+				.filter(
+					({ name, isWritten }) =>
+						!context.skipped.has(name) && (isWritten?.() ?? true),
+				)
 				.map((declaration) => ({
 					name: declaration.name,
 					text: declare(declaration),
@@ -1196,9 +1787,9 @@ export const generateTypes = (
 			`Kept types use skipped ones: ${[...conflicts].join(", ")}`,
 		);
 	}
-	const sections = blocks.map(({ service, declarations }) =>
+	const sections = blocks.map(({ declarations }) =>
 		mapNames(
-			`${service}${declarations.map(({ text }) => text).join("\n")}`,
+			declarations.map(({ text }) => text).join("\n"),
 			(name) => renames.get(name) ?? name,
 		),
 	);

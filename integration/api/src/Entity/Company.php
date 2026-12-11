@@ -13,7 +13,7 @@ use Doctrine\ORM\Mapping as ORM;
 // The class is also a second, read-only resource.
 #[ORM\Entity]
 #[ApiResource]
-#[ApiResource(routePrefix: '/admin', operations: [new GetCollection()])]
+#[ApiResource(routePrefix: '/admin', operations: [new GetCollection(uriTemplate: '/companies')])]
 #[ApiFilter(PropertyFilter::class)]
 class Company
 {

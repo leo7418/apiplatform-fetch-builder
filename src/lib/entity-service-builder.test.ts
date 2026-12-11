@@ -18,7 +18,7 @@ const makeService = () => {
 		headers: { Authorization: "Bearer some-complex-token" },
 		onUnauthorized: mock.fn() as () => void,
 	});
-	const entityService = entityServiceBuilder<EntityIri, Entity>(
+	const entityService = entityServiceBuilder<{ iri: EntityIri; model: Entity }>(
 		fetcher,
 		entityPath,
 	);
@@ -67,11 +67,11 @@ describe("entityServiceBuilder", () => {
 	});
 
 	test("should send a FormData body as it is", async () => {
-		const mediaService = entityServiceBuilder<
-			Iri<"media">,
-			Entity,
-			{ body: FormData }
-		>("https://example.com", "/media");
+		const mediaService = entityServiceBuilder<{
+			iri: Iri<"media">;
+			model: Entity;
+			body: FormData;
+		}>("https://example.com", "/media");
 		const form = new FormData();
 		form.append("file", new Blob(["abc"]), "a.txt");
 		const sent: unknown[] = [];
@@ -327,10 +327,10 @@ describe("entityServiceBuilder", () => {
 			reviewers: (Company | CompanyIri)[];
 			seo: { "@id": string; "@type": string; title: string; author: Company };
 		};
-		const articles = entityServiceBuilder<Iri<"articles">, Article>(
-			"https://example.com",
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"articles">;
+			model: Article;
+		}>("https://example.com", "/articles");
 		const company: Company = {
 			"@id": "/companies/1",
 			"@type": "Company",
@@ -374,10 +374,10 @@ describe("entityServiceBuilder", () => {
 			company: Company | CompanyIri;
 			readonly slug: string;
 		};
-		const articles = entityServiceBuilder<Iri<"articles">, Article>(
-			"https://example.com",
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"articles">;
+			model: Article;
+		}>("https://example.com", "/articles");
 		const article: Item<Article, Iri<"articles">> = {
 			"@context": "/contexts/Article",
 			"@id": "/articles/7",
@@ -432,10 +432,10 @@ describe("entityServiceBuilder", () => {
 			absolute: Loose;
 			vocabulary: Loose;
 		};
-		const articles = entityServiceBuilder<Iri<"articles">, Article>(
-			"https://example.com",
-			"/articles",
-		);
+		const articles = entityServiceBuilder<{
+			iri: Iri<"articles">;
+			model: Article;
+		}>("https://example.com", "/articles");
 		const schema = {
 			"@context": "https://schema.org",
 			"@id": "https://example.org/people/1",
@@ -495,11 +495,11 @@ describe("entityServiceBuilder", () => {
 
 	test("should treat an array body and a body without prototype like any other", async () => {
 		type Tag = { id: string; name: string };
-		const tags = entityServiceBuilder<
-			Iri<"tags", string>,
-			Tag,
-			{ body: { name: string }[] | { name: string } }
-		>("https://example.com", "/tags");
+		const tags = entityServiceBuilder<{
+			iri: Iri<"tags", string>;
+			model: Tag;
+			body: { name: string }[] | { name: string };
+		}>("https://example.com", "/tags");
 		const copied = [
 			{ "@id": "/tags/a%20b", "@type": "Tag", id: "a b", name: "a" },
 		];
@@ -864,7 +864,7 @@ describe("entityServiceBuilder", () => {
 	});
 
 	test("should ignore a trailing slash in the path of the resource", async () => {
-		const service = entityServiceBuilder<EntityIri, Entity>(
+		const service = entityServiceBuilder<{ iri: EntityIri; model: Entity }>(
 			"https://example.com",
 			"/entities/",
 		);
@@ -1302,6 +1302,95 @@ describe("entityServiceBuilder", () => {
 		]);
 	});
 
+	test("should read its collection on the path it is given", async () => {
+		const { entityService } = makeService();
+		const from = "/owners/3/entities";
+		const requests: [string, boolean][] = [];
+
+		global.fetch = async (input, init) => {
+			const url = new URL(input.toString());
+			const page = Number(url.searchParams.get("page")) || 1;
+			requests.push([url.pathname + url.search, "from" in (init ?? {})]);
+			return new Response(
+				JSON.stringify({
+					member: [makeItem(page, `Entity ${page}`)],
+					totalItems: 2,
+					view: {
+						"@id": `${from}?page=${page}`,
+						...(page < 2 && { next: `${from}?page=${page + 1}` }),
+					},
+				}),
+				{ status: 200 },
+			);
+		};
+
+		const page = await entityService.getAll({ from, properties: ["name"] });
+		const all = await entityService.getAllPages({ from, pageSize: 1 });
+		await entityService.getAllPages({ from }, () => false);
+		// @ts-expect-error an item is read on its IRI
+		await entityService.get(1, { from });
+		await entityService.getAll({ from: "" });
+		await entityService.getAllPages({ from: undefined }, () => false);
+
+		assert.equal(page.member[0].name, "Entity 1");
+		assert.equal(all.member.length, 2);
+		assert.deepStrictEqual(requests, [
+			["/owners/3/entities?properties%5B%5D=name", false],
+			["/owners/3/entities?itemsPerPage=1", false],
+			["/owners/3/entities?page=2", false],
+			["/owners/3/entities?itemsPerPage=100", false],
+			["/entities/1", false],
+			["/entities", false],
+			["/entities?itemsPerPage=100", false],
+		]);
+
+		global.fetch = async () => new Response("[]", { status: 200 });
+		await assert.rejects(() => entityService.getAllPages({ from }), {
+			name: "TypeError",
+			message: '"/owners/3/entities" did not return a collection',
+		});
+	});
+
+	test("should open the service of a resource under one of its items", async () => {
+		const { entityService } = makeService();
+		const parents = entityServiceBuilder<{
+			iri: EntityIri;
+			model: Entity;
+			children: {
+				notes: {
+					iri: Iri<"notes">;
+					model: { title: string };
+					filters: { title?: string };
+				};
+			};
+		}>("https://example.com", "/entities");
+		const requests: [string | undefined, string][] = [];
+
+		global.fetch = async (input, init) => {
+			requests.push([init?.method, input.toString()]);
+			return new Response(JSON.stringify({ member: [] }), { status: 200 });
+		};
+
+		await parents.sub(3, "notes").getAll({ filters: { title: "a" } });
+		await parents.sub("/entities/4", "notes").create({ title: "b" });
+		await parents.sub(3, "notes").get(7);
+		const refused = () => [
+			// @ts-expect-error a segment the resource does not declare
+			parents.sub(3, "tags"),
+			// @ts-expect-error the filters are the ones of the resource under it
+			parents.sub(3, "notes").getAll({ filters: { name: "a" } }),
+			// @ts-expect-error a resource that declares nothing under it
+			entityService.sub(1, "notes"),
+		];
+
+		assert.equal(typeof refused, "function");
+		assert.deepStrictEqual(requests, [
+			["GET", "https://example.com/entities/3/notes?title=a"],
+			["POST", "https://example.com/entities/4/notes"],
+			["GET", "https://example.com/entities/3/notes/7"],
+		]);
+	});
+
 	test("should send the request options of a write after its body", async () => {
 		const { entityService } = makeService();
 		const controller = new AbortController();
@@ -1356,7 +1445,7 @@ describe("entityServiceBuilder", () => {
 
 	test("should build the IRI from a string identifier", async () => {
 		type BookIri = Iri<"books", string>;
-		const bookService = entityServiceBuilder<BookIri, Entity>(
+		const bookService = entityServiceBuilder<{ iri: BookIri; model: Entity }>(
 			"https://example.com",
 			"/books",
 		);
@@ -1385,10 +1474,10 @@ describe("entityServiceBuilder", () => {
 	});
 
 	test("should encode a string identifier", async () => {
-		const bookService = entityServiceBuilder<Iri<"books", string>, Entity>(
-			"https://example.com/api",
-			"/books",
-		);
+		const bookService = entityServiceBuilder<{
+			iri: Iri<"books", string>;
+			model: Entity;
+		}>("https://example.com/api", "/books");
 		const urls: string[] = [];
 
 		global.fetch = async (input) => {
@@ -1408,10 +1497,10 @@ describe("entityServiceBuilder", () => {
 	});
 
 	test("should reject an identifier that cannot be a path segment", async () => {
-		const bookService = entityServiceBuilder<Iri<"books", string>, Entity>(
-			"https://example.com/api",
-			"/books",
-		);
+		const bookService = entityServiceBuilder<{
+			iri: Iri<"books", string>;
+			model: Entity;
+		}>("https://example.com/api", "/books");
 		const fetchMock = mock.fn(async () => new Response("{}"));
 		global.fetch = fetchMock;
 
