@@ -68,6 +68,7 @@ export type EntityResource = {
 export type AnyResource = {
 	iri: AnyIri;
 	model: object;
+	body: object | { [property: string]: unknown };
 	children: { [segment: string]: AnyResource };
 };
 

@@ -2,7 +2,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { generateTypes, type Config } from "./generate.ts";
+import { generate, type Config } from "./generate.ts";
 
 const USAGE =
 	'Usage: apiplatform-fetch-builder generate <api-url | openapi.json> <output> [--hydra docs.jsonld] [--header "Name: value"] [--keep-null-values] [--config config.json]';
@@ -223,19 +223,15 @@ const run = async (given: string[]) => {
 				: `${hidden(hydraFile ?? input)} holds no Hydra documentation`,
 		);
 	}
-	const generated = generateTypes(
+	const { text, resources } = generate(
 		openApi,
 		hydraDocument,
 		keepNullValues,
 		configFile ? await readConfig(configFile) : {},
 	);
-	const count = (text: string) =>
-		text.match(/^export type \S+Iri =\s*(?:\| )?\w*Iri</gm)?.length ?? 0;
-	const resources = count(generated);
 	const documented =
 		resources ||
-		(configFile &&
-			count(generateTypes(openApi, hydraDocument, keepNullValues)));
+		(configFile && generate(openApi, hydraDocument, keepNullValues).resources);
 	if (!documented) {
 		throw new Error(`No resource found in ${hidden(input)}`);
 	}
@@ -244,7 +240,7 @@ const run = async (given: string[]) => {
 		? output
 		: join(output, "api-types.ts");
 	await mkdir(dirname(file), { recursive: true });
-	await writeFile(file, generated);
+	await writeFile(file, text);
 	console.log(`${file} written: ${resources} resources`);
 	if (!hydraDocument) {
 		console.warn(

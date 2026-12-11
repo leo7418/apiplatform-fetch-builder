@@ -209,6 +209,15 @@ describe("types", () => {
 			filters: [{ id: "title", value: "a" }],
 		});
 		const created = await untyped.create({ title: "Dune" });
+		class Draft {
+			title = "Dune";
+		}
+		const draft = new Draft();
+		await untyped.create(draft);
+		await untyped.upsert({ title: "Dune" });
+		await untyped.update({ "@id": "/api/books/1", title: "Dune" });
+		await untyped.replace({ "@id": "/api/books/1", title: "Dune" });
+		await untyped.update(1, draft);
 		await untyped.sub(1, "chapters").sub(2, "notes").getAll();
 		const shelved = await shelves.sub(1, "books").getAll();
 		await booksOf(
@@ -243,6 +252,11 @@ describe("types", () => {
 		assert.deepEqual(urls, [
 			"https://example.com/api/books?title=a",
 			"https://example.com/api/books",
+			"https://example.com/api/books",
+			"https://example.com/api/books",
+			"https://example.com/api/books/1",
+			"https://example.com/api/books/1",
+			"https://example.com/api/books/1",
 			"https://example.com/api/books/1/chapters/2/notes",
 			"https://example.com/api/shelves/1/books",
 			"https://example.com/api/shelves/2/books",
