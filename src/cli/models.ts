@@ -57,7 +57,7 @@ const writeModel = (
 	returnedType(
 		propertiesOf(schema, context.api.schemas),
 		scopeOf(context, resource.name, schema, {
-			selectable: resource.selectable,
+			selectable: context.api.selectable.has(resource.name),
 			self: resource.name,
 			...options,
 		}),
@@ -203,7 +203,8 @@ export const declareModel = (
 			writeModel({ ...context, edits }, model, writersOf(context, model), {
 				path: name,
 				self: name,
-				selectable: resource.selectable && !groupsOf(schema),
+				selectable:
+					context.api.selectable.has(resource.name) && !groupsOf(schema),
 			}),
 	);
 };

@@ -324,6 +324,98 @@ describe("generateTypes", () => {
 		assert.match(generateTypes(openApi, twice), /\treviewers: AuthorIri\[\];/);
 	});
 
+	test("should type a relation as its resource too when a selection embeds it, through the resource that holds it when it has no collection", () => {
+		const parameters = [{ name: "properties[]" }];
+		const holding = (properties: Record<string, object>) => ({
+			type: "object",
+			properties: { name: { type: "string" }, ...properties },
+		});
+		const holds = (title: string, relations: Record<string, string>) => ({
+			"@id": `#${title}`,
+			title,
+			supportedProperty: Object.entries(relations).map(([name, target]) => ({
+				title: name,
+				property: { range: `#${target}` },
+			})),
+		});
+		const documented: OpenApiDocument = {
+			paths: {
+				"/orders": { get: { ...listed("Order.jsonld").get, parameters } },
+				"/orders/{id}": item("Order.jsonld"),
+				"/orders/{orderId}/parcels": {
+					get: { ...listed("Parcel.jsonld").get, parameters },
+				},
+				"/parcels/{id}": item("Parcel.jsonld"),
+				"/receipts/{id}": {
+					get: { ...item("Receipt.jsonld").get, parameters },
+				},
+				"/payments/{id}": item("Payment.jsonld"),
+				"/refunds/{id}": item("Refund.jsonld"),
+				"/coupons/{id}": item("Coupon.jsonld-coupon.read"),
+				"/drafts/{id}": item("Draft.jsonld"),
+				"/customers": listed("Customer.jsonld"),
+				"/customers/{id}": item("Customer.jsonld"),
+			},
+			components: {
+				schemas: {
+					"Order.jsonld": holding({
+						payment: iri,
+						coupon: iri,
+						customer: iri,
+					}),
+					"Parcel.jsonld": holding({ order: iri }),
+					"Receipt.jsonld": holding({ order: iri }),
+					"Payment.jsonld": holding({ refunds: listOf(iri) }),
+					"Refund.jsonld": holding({ customer: iri }),
+					"Coupon.jsonld-coupon.read": holding({ customer: iri }),
+					"Draft.jsonld": holding({ order: iri }),
+					"Customer.jsonld": holding({ orders: listOf(iri) }),
+				},
+			},
+		};
+		const hydra = {
+			supportedClass: [
+				holds("Order", {
+					payment: "Payment",
+					coupon: "Coupon",
+					customer: "Customer",
+				}),
+				holds("Parcel", { order: "Order" }),
+				holds("Receipt", { order: "Order" }),
+				holds("Payment", { refunds: "Refund" }),
+				holds("Refund", { customer: "Customer" }),
+				holds("Coupon", { customer: "Customer" }),
+				holds("Draft", { order: "Order" }),
+				holds("Customer", { orders: "Order" }),
+			],
+		};
+		const generated = generateTypes(documented, hydra);
+		const relationsOf = (name: string) =>
+			[
+				...(generated
+					.split(`export type ${name} = {\n`)[1]
+					?.split("\n};")[0]
+					.matchAll(/readonly (?!name)(.+);/g) ?? []),
+			].map(([, property]) => property);
+
+		assert.deepEqual(relationsOf("Order"), [
+			"payment: Payment | PaymentIri",
+			"coupon: Coupon | CouponIri",
+			"customer: Customer | CustomerIri",
+		]);
+		assert.deepEqual(relationsOf("Parcel"), ["order: Order | OrderIri"]);
+		assert.deepEqual(relationsOf("Receipt"), ["order: Order | OrderIri"]);
+		assert.deepEqual(relationsOf("Payment"), [
+			"refunds: (Refund | RefundIri)[]",
+		]);
+		assert.deepEqual(relationsOf("Refund"), [
+			"customer: Customer | CustomerIri",
+		]);
+		assert.deepEqual(relationsOf("Coupon"), ["customer: CustomerIri"]);
+		assert.deepEqual(relationsOf("Draft"), ["order: OrderIri"]);
+		assert.deepEqual(relationsOf("Customer"), ["orders: OrderIri[]"]);
+	});
+
 	test("should read the prefixed keys of an older Hydra documentation", () => {
 		const prefixed = {
 			"hydra:supportedClass": [
@@ -3594,6 +3686,14 @@ export type BookSubmitBody = {
 								},
 								required: ["width"],
 							},
+							stock: {
+								type: "object",
+								properties: {
+									paper: { type: "integer" },
+									digital: { type: "integer" },
+								},
+								required: [],
+							},
 							place: {
 								allOf: [
 									reference("Place"),
@@ -3662,6 +3762,10 @@ export type Member = {
 	cover: {
 		width: number;
 		credit?: string;
+	};
+	stock: {
+		paper?: number;
+		digital?: number;
 	};
 	place: {
 		street: string;

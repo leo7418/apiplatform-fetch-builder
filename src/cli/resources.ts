@@ -24,8 +24,6 @@ export type Route = {
 	identifier: string;
 	read: Schema;
 	writes: Exchange[];
-	/** Whether the reads take `properties[]` */
-	selectable: boolean;
 	/** Whether the writes answer with the resource */
 	output: boolean;
 };
@@ -45,6 +43,8 @@ export type Api = {
 	/** Resource that a relation holds, by `Class.property` */
 	targets: Map<string, string>;
 	resources: Map<string, Resource>;
+	/** Resources whose relations are embedded once a selection names one of their properties */
+	selectable: Set<string>;
 };
 
 const ITEM_PATH = /^\/(.+)\/\{([^/{}]+)\}$/;
@@ -173,7 +173,9 @@ const orderOf = ({ collection, writes }: Route) => [
 	writes.length ? 0 : 1,
 ];
 
-const readResources = (api: Omit<Api, "resources" | "targets">) => {
+const readResources = (
+	api: Omit<Api, "resources" | "targets" | "selectable">,
+) => {
 	const paths = Object.entries(api.paths);
 	const routeOf = (path: string, read: Schema, item?: string) => {
 		const writes = writesOf(api, path, item);
@@ -181,11 +183,6 @@ const readResources = (api: Omit<Api, "resources" | "targets">) => {
 			collection: path,
 			read,
 			writes: requestsOf(writes),
-			selectable:
-				!groupsOf(read) &&
-				(api.paths[path]?.get?.parameters ?? []).some(
-					({ name }) => name === "properties[]",
-				),
 			output: hasOutput(writes),
 		};
 	};
@@ -241,20 +238,65 @@ const readResources = (api: Omit<Api, "resources" | "targets">) => {
 	return resources;
 };
 
+/** Resources whose routes document `properties[]`, and those they hold that have no collection, the only route where API Platform documents it. */
+const readSelectable = (api: Omit<Api, "selectable">) => {
+	const reads = Object.entries(api.paths).flatMap(([path, { get }]) => {
+		const members = membersOf(schemaOf(get?.responses?.["200"]));
+		return get
+			? [
+					{
+						path,
+						listed: resourceName(schemaName(members), api),
+						takesProperties: get.parameters?.some(
+							({ name }) => name === "properties[]",
+						),
+					},
+				]
+			: [];
+	});
+	const selectable = new Set<string>();
+	const strict = new Set<string>();
+	api.resources.forEach(({ name, collection, read, routes }) => {
+		const lists = reads.filter(
+			({ path, listed }) => path === collection || listed === name,
+		);
+		const items = reads.filter(({ path }) =>
+			routes.some(({ item }) => item === path),
+		);
+		const isDocumented = [...lists, ...items].some(
+			({ takesProperties }) => takesProperties,
+		);
+		if (isDocumented && !groupsOf(read)) {
+			selectable.add(name);
+		} else if (lists.length || groupsOf(read)) {
+			strict.add(name);
+		}
+	});
+	selectable.forEach((holder) =>
+		api.targets.forEach((target, property) => {
+			if (property.startsWith(`${holder}.`) && !strict.has(target)) {
+				selectable.add(target);
+			}
+		}),
+	);
+	return selectable;
+};
+
 export const readApi = (
 	document: OpenApiDocument,
 	hydraDocument: HydraDocument | undefined,
 ): Api => {
 	const schemas = document.components?.schemas ?? {};
-	const api = {
+	const routes = {
 		base: basePath(document),
 		paths: document.paths ?? {},
 		schemas,
 		twins: readTwins(schemas),
 	};
-	return {
-		...api,
-		targets: readTargets(hydraDocument, api.twins),
-		resources: readResources(api),
+	const api = {
+		...routes,
+		targets: readTargets(hydraDocument, routes.twins),
+		resources: readResources(routes),
 	};
+	return { ...api, selectable: readSelectable(api) };
 };
