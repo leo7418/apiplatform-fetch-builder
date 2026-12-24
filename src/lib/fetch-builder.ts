@@ -217,8 +217,8 @@ type RefreshState = Map<string, Promise<RefreshFailure | undefined>>;
 
 const refreshStates = new WeakMap<BuilderConfig, Map<string, RefreshState>>();
 
-const assertSafeKey = (key: string, context: string) => {
-	if (!/^[\w.-]+$/.test(key)) {
+const assertSafeKey = (key: string, context: string, safe = /^[\w.-]+$/) => {
+	if (!safe.test(key)) {
 		throw new TypeError(`Unsafe ${context} key: "${key}"`);
 	}
 };
@@ -294,7 +294,7 @@ const appendFilter = (
 			throw new TypeError(`Unsupported filter value: "${name}"`);
 		}
 		Object.keys(value).forEach((key) => {
-			assertSafeKey(key, "filter sub-key");
+			assertSafeKey(key, "nested filter");
 			const nested = value[key];
 			if (nested instanceof Date) {
 				searchParams.append(`${name}[${key}]`, nested.toISOString());
@@ -341,7 +341,7 @@ const buildQuery = ({
 				value == null ? [] : [{ id, value }],
 			);
 	entries.forEach(({ id, value }) => {
-		assertSafeKey(id, "filter");
+		assertSafeKey(id, "filter", /^!{0,2}[\w.-]+$/);
 		appendFilter(searchParams, id, value);
 	});
 

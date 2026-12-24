@@ -1,7 +1,11 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { generateTypes, type OpenApiDocument } from "./generate.ts";
+import { generate } from "./generate.ts";
+import { type OpenApiDocument } from "./openapi.ts";
+
+const generateTypes = (...args: Parameters<typeof generate>) =>
+	generate(...args).text;
 
 const reference = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 
@@ -31,6 +35,12 @@ const listed = (name: string) => ({
 });
 
 const iri = { type: "string", format: "iri-reference" };
+
+const listOf = (items: object) => ({ type: "array", items });
+
+const taking = (schema: object, format = "application/ld+json") => ({
+	requestBody: { content: { [format]: { schema } } },
+});
 
 const openApi: OpenApiDocument = {
 	paths: {
@@ -759,6 +769,7 @@ export type AdminProductResource = {
 				"/tasks/stats": item("Task2.Stats.jsonld"),
 				"/tasks/{id}": item("Task.jsonld"),
 				"/contact": { post: { requestBody: content("Contact.jsonld") } },
+				"/support": { post: { requestBody: content("Contact") } },
 				"/reports/short": item("Summary.Report.jsonld-short"),
 				"/reports/long": item("Summary.Report.jsonld-long"),
 				"/dashboard": item("Dashboard.jsonld"),
@@ -777,6 +788,7 @@ export type AdminProductResource = {
 						type: "object",
 						properties: { phone: { type: ["string", "null"] } },
 					},
+					Contact: { type: "object", properties: { topic: count } },
 					"Summary.Report.jsonld-short": {
 						type: "object",
 						properties: { total: count },
@@ -802,6 +814,7 @@ export type AdminProductResource = {
 				"User",
 				"UserResource",
 				"Contact",
+				"Contact2",
 				"Dashboard",
 				"SummaryReportLong",
 				"SummaryReportShort",
@@ -817,6 +830,10 @@ export type AdminProductResource = {
 			generated,
 			/\/\*\* Returned by GET \/users\/statistics, GET \/users\/stats\. \*\/\nexport type UserStats = /,
 		);
+		const paths = Object.fromEntries(
+			Object.entries(shared.paths ?? {}).reverse(),
+		);
+		assert.equal(generateTypes({ ...shared, paths }), generated);
 	});
 
 	test("should keep the null of an array item or of a map value", () => {
@@ -1096,7 +1113,7 @@ export type ReviewResource = {
 	test("should say what the service of a resource needs, and that its collections are prefixed", () => {
 		const silent: OpenApiDocument = {
 			paths: {
-				"/webhooks": {
+				"/letters": {
 					get: {
 						responses: {
 							"200": {
@@ -1107,7 +1124,7 @@ export type ReviewResource = {
 											properties: {
 												"hydra:member": {
 													type: "array",
-													items: reference("Webhook.jsonld"),
+													items: reference("Letter.jsonld"),
 												},
 											},
 										},
@@ -1117,17 +1134,17 @@ export type ReviewResource = {
 						},
 					},
 					post: {
-						requestBody: content("Webhook.jsonld"),
+						requestBody: content("Letter.jsonld"),
 						responses: { "204": {} },
 					},
 				},
-				"/webhooks/{id}": item("Webhook.jsonld"),
+				"/letters/{id}": item("Letter.jsonld"),
 			},
 			components: {
 				schemas: {
-					"Webhook.jsonld": {
+					"Letter.jsonld": {
 						type: "object",
-						properties: { url: { type: "string" } },
+						properties: { subject: { type: "string" } },
 					},
 				},
 			},
@@ -1136,7 +1153,7 @@ export type ReviewResource = {
 
 		assert.match(
 			generated,
-			/\/\/ As a service: entityServiceBuilder<WebhookResource>\(api, "\/webhooks"\)\nexport type WebhookResource = \{\n\tiri: WebhookIri;\n\tmodel: Webhook;\n\tfilters: WebhookFilters;\n\tsortBy: WebhookSort;\n\toutput: false;\n\};\n/,
+			/\/\/ As a service: entityServiceBuilder<LetterResource>\(api, "\/letters"\)\nexport type LetterResource = \{\n\tiri: LetterIri;\n\tmodel: Letter;\n\tfilters: LetterFilters;\n\tsortBy: LetterSort;\n\toutput: false;\n\};\n/,
 		);
 		assert.match(
 			generated,
@@ -1144,7 +1161,7 @@ export type ReviewResource = {
 		);
 	});
 
-	test("should not write a body for a route that takes what the standard writes take", () => {
+	test("should not write a body for a route that takes what the route of its resource takes", () => {
 		const subject = { type: "string" };
 		const imported: OpenApiDocument = {
 			paths: {
@@ -1155,14 +1172,45 @@ export type ReviewResource = {
 						),
 					},
 				},
-				"/tickets/{id}": item("Ticket.jsonld"),
+				"/tickets/{id}": {
+					...item("Ticket.jsonld"),
+					patch: taking({
+						allOf: [
+							reference("Ticket.jsonld-ticket.write"),
+							{ required: ["subject"] },
+						],
+					}),
+				},
+				"/tickets/clone": {
+					post: { requestBody: content("Ticket.jsonld-ticket.clone") },
+				},
 				"/tickets/import": {
 					post: { requestBody: content("Ticket.jsonld-ticket.write") },
+				},
+				"/tickets/open": {
+					post: taking(reference("Ticket-ticket.admin_validation.open")),
+				},
+				"/admin/tickets/{id}": {
+					...item("Ticket.jsonld"),
+					patch: taking(reference("Ticket-ticket.admin")),
 				},
 			},
 			components: {
 				schemas: {
 					"Ticket.jsonld": { type: "object", properties: { subject } },
+					"Ticket-ticket.admin": {
+						type: "object",
+						properties: { subject, note: subject },
+					},
+					"Ticket-ticket.admin_validation.open": {
+						type: "object",
+						required: ["note"],
+						properties: { subject, note: subject },
+					},
+					"Ticket.jsonld-ticket.clone": {
+						type: "object",
+						properties: { subject },
+					},
 					"Ticket.jsonld-ticket.write": {
 						type: "object",
 						properties: { subject },
@@ -1175,7 +1223,445 @@ export type ReviewResource = {
 			},
 		};
 
-		assert.doesNotMatch(generateTypes(imported), /Taken by/);
+		assert.deepEqual(generateTypes(imported).match(/Taken by .*(?=\.)/g), [
+			"Taken by PATCH /admin/tickets/{id}",
+			"Taken by POST /tickets/open",
+		]);
+	});
+
+	test("should write what a route takes or returns when the route of its resource does not", () => {
+		const text = { type: "string" };
+		const shape = (...names: string[]) => ({
+			type: "object",
+			properties: Object.fromEntries(names.map((name) => [name, text])),
+		});
+		const generated = generateTypes({
+			paths: {
+				"/invitations": { post: taking(reference("User-invite")) },
+				"/invitations/{id}": item("Invitation.jsonld"),
+				"/users": {
+					...listed("User.jsonld"),
+					post: taking(reference("User.UserInput")),
+				},
+				"/users/{id}": item("User.jsonld"),
+				"/admin/users/{id}": {
+					...item("User.jsonld"),
+					patch: taking(reference("User-admin")),
+				},
+				"/companies/{companyId}/users": {
+					...listed("User.jsonld"),
+					post: taking(reference("User-admin")),
+				},
+				"/register": { post: taking(reference("User-admin")) },
+				"/rooms/{roomId}/users": {
+					...listed("User.jsonld"),
+					post: taking(reference("User.UserInput")),
+				},
+				"/support/users/{id}": {
+					...item("User.SupportView.jsonld"),
+					patch: taking(reference("User.SupportInput")),
+				},
+				"/teams/{teamId}/users": {
+					...listed("User.jsonld"),
+					post: taking(reference("User.SupportInput")),
+				},
+				"/users/invite": { post: taking(reference("User-invite")) },
+			},
+			components: {
+				schemas: {
+					"Invitation.jsonld": shape("email"),
+					"User.jsonld": shape("name"),
+					"User-admin": shape("name", "role"),
+					"User-invite": shape("email"),
+					"User.SupportInput": shape("note"),
+					"User.SupportView.jsonld": shape("name"),
+					"User.UserInput": shape("name", "password"),
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`export type UserBody = WriteBody<User> & {
+	password?: string;
+};
+/** Taken by PATCH /admin/users/{id}. */
+export type AdminUserBody = WriteBody<User> & {
+	role?: string;
+};
+/** Taken by POST /companies/{companyId}/users. */
+export type CompanyUserBody = {
+	name?: string;
+	role?: string;
+};
+/** Taken by POST /register. */
+export type UserRegisterBody = CompanyUserBody;
+/** Taken by POST /users/invite. */
+export type UserInviteBody = {
+	email?: string;
+};
+`),
+		);
+		assert.ok(
+			generated.endsWith(`
+/** Taken by PATCH /support/users/{id}, POST /teams/{teamId}/users. */
+export type SupportInput = {
+	note: string;
+};
+
+/** Returned by GET /support/users/{id}. */
+export type SupportView = {
+	name: string;
+};
+`),
+		);
+		assert.deepEqual(
+			[
+				...generated.matchAll(
+					/^export type (User\w*|\w+User)Resource = \{(?:\n\t.*)*?\n\tbody: (\w+);/gm,
+				),
+			].map(([, name, body]) => [name, body]),
+			[
+				["User", "UserBody"],
+				["CompanyUser", "CompanyUserBody"],
+				["TeamUser", "SupportInput"],
+			],
+		);
+		assert.doesNotMatch(generated, /RoomUser|UserInput/);
+	});
+
+	test("should read the bodies and the classes of a resource whose item is an output class", () => {
+		const text = { type: "string" };
+		const shape = (...names: string[]) => ({
+			type: "object",
+			properties: Object.fromEntries(names.map((name) => [name, text])),
+		});
+		const generated = generateTypes({
+			paths: {
+				"/cards": { post: taking(reference("Card.CardInput")) },
+				"/cards/{id}": {
+					...item("Card.CardView.jsonld"),
+					patch: taking(reference("Card-write")),
+				},
+				"/admin/cards/{id}": {
+					...item("Card.jsonld"),
+					patch: taking(reference("Card-admin")),
+				},
+				"/desk/cards/{id}": {
+					...item("Card.CardView.jsonld"),
+					patch: taking(reference("Card-desk")),
+				},
+				"/cards/print": { post: taking(reference("Card.CardView.jsonld")) },
+				"/cards/template": item("Card.CardInput"),
+			},
+			components: {
+				schemas: {
+					"Card.CardInput": shape("title"),
+					"Card.CardView.jsonld": shape("title"),
+					"Card.jsonld": shape("title"),
+					"Card-admin": shape("title", "status"),
+					"Card-desk": shape("title", "note"),
+					"Card-write": shape("title", "secret"),
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`export type Card = {
+	title: string;
+};
+export type CardBody = WriteBody<Card> & {
+	secret?: string;
+};
+/** Taken by PATCH /admin/cards/{id}. */
+export type AdminCardBody = WriteBody<Card> & {
+	status?: string;
+};
+/** Taken by PATCH /desk/cards/{id}. */
+export type DeskCardBody = WriteBody<Card> & {
+	note?: string;
+};
+// As a service: `),
+		);
+		assert.ok(
+			generated.endsWith(`
+/** Returned by GET /cards/template. */
+export type CardInput = {
+	title: string;
+};
+
+/** Taken by POST /cards/print. */
+export type CardView = {
+	title: string;
+};
+`),
+		);
+	});
+
+	test("should name a list apart from the body of the items of its route", () => {
+		const text = { type: "string" };
+		const generated = generateTypes({
+			paths: {
+				"/users/{id}": {
+					...item("User.jsonld"),
+					patch: taking(reference("User-write")),
+				},
+				"/staff": {
+					...listed("User.jsonld"),
+					post: taking(listOf(reference("User-write"))),
+				},
+				"/staff/{id}": {
+					...item("User.jsonld"),
+					patch: taking(reference("User-staff")),
+				},
+			},
+			components: {
+				schemas: {
+					"User.jsonld": { type: "object", properties: { name: text } },
+					"User-staff": { type: "object", properties: { desk: text } },
+					"User-write": { type: "object", properties: { name: text } },
+				},
+			},
+		});
+
+		assert.deepEqual(
+			[...generated.matchAll(/^\/\*\* (.*) \*\/\nexport type (\w+Body)/gm)].map(
+				([, comment, name]) => [name, comment],
+			),
+			[
+				["UserStaffBody", "Taken by PATCH /staff/{id}."],
+				["UserStaffListBody", "List taken by POST /staff."],
+			],
+		);
+	});
+
+	test("should give a model the body of the routes that return it, when two item routes share a path", () => {
+		const text = { type: "string" };
+		const generated = generateTypes({
+			paths: {
+				"/books": listed("Book.jsonld"),
+				"/books/{id}": {
+					...item("Book.jsonld"),
+					patch: taking(reference("Book-write")),
+				},
+				"/books/{slug}": {
+					...item("Book.jsonld-full"),
+					patch: taking(reference("Book-full.write")),
+				},
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book.jsonld-full": {
+						type: "object",
+						properties: { title: text, summary: text },
+					},
+					"Book-write": { type: "object", properties: { title: text } },
+					"Book-full.write": {
+						type: "object",
+						properties: { summary: text, secret: text },
+					},
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`export type BookFullBody = WriteBody<BookFull> & {
+	secret?: string;
+};
+`),
+		);
+		assert.match(
+			generated,
+			/export type BookResource = \{\n\tiri: BookIri;\n\tmodel: Book;\n\tfilters: /,
+		);
+	});
+
+	test("should type the body of a route that takes more than the resource it returns", () => {
+		const text = { type: "string" };
+		const token = {
+			type: "object",
+			properties: { token: text, coupon: text },
+		};
+		const books = listed("Book.jsonld");
+		const library: OpenApiDocument = {
+			paths: {
+				"/books": {
+					...books,
+					post: taking({ allOf: [reference("Book-write"), token] }),
+				},
+				"/books/{id}": item("Book.jsonld"),
+				"/books/{isbn}": item("Book.jsonld"),
+				"/admin/books": { ...books, post: taking(reference("Book-admin")) },
+				"/admin/books/{id}": item("Book.jsonld"),
+				"/partner/books/{id}": {
+					...item("Book.jsonld-partner"),
+					patch: taking(reference("Book-partner")),
+				},
+				"/books/offer": { post: taking(reference("Book-offer")) },
+				"/shop/books": { ...books, post: taking(reference("Book-shop")) },
+				"/shop/books/{id}": item("Book.jsonld"),
+				"/staff/books/{id}": {
+					...item("Book.jsonld-validation.staff"),
+					patch: taking(reference("Book-staff")),
+				},
+				"/users/{userId}/books": books,
+				"/users/{user_id}/books/{id}": {
+					...item("Book.jsonld"),
+					patch: taking(reference("Book-user")),
+				},
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book.jsonld-partner": {
+						type: "object",
+						properties: { title: text },
+					},
+					"Book.jsonld-validation.staff": {
+						type: "object",
+						properties: { title: { type: ["string", "null"] } },
+					},
+					"Book-write": { type: "object", properties: { title: text } },
+					"Book-admin": {
+						type: "object",
+						properties: { title: text, secret: text },
+					},
+					"Book-offer": {
+						type: "object",
+						required: ["title"],
+						properties: { title: text, secret: text },
+					},
+					"Book-partner": { type: "object", properties: { secret: text } },
+					"Book-shop": {
+						type: "object",
+						properties: { title: text, coupon: text },
+					},
+					"Book-staff": {
+						type: "object",
+						properties: { secret: text, note: text },
+					},
+					"Book-user": {
+						type: "object",
+						properties: { token: { type: "integer" } },
+					},
+				},
+			},
+		};
+
+		assert.ok(
+			generateTypes(library).endsWith(`export type Book = {
+	title: string;
+};
+/** Taken by POST /books, POST /shop/books. */
+export type BookBody = WriteBody<Book> & {
+	token?: string;
+	coupon?: string;
+};
+/** Taken by POST /admin/books. */
+export type AdminBookBody = WriteBody<Book> & {
+	secret?: string;
+};
+/** Taken by PATCH /partner/books/{id}. */
+export type PartnerBookBody = AdminBookBody;
+/** Taken by PATCH /staff/books/{id}. */
+export type StaffBookBody = WriteBody<Book> & {
+	secret?: string;
+	note?: string;
+};
+/** Taken by PATCH /users/{user_id}/books/{id}. */
+export type UserBookBody = WriteBody<Book> & {
+	token?: number;
+};
+/** Taken by POST /books/offer. */
+export type BookOfferBody = {
+	title: string;
+	secret?: string;
+};
+/** Filters of GET /books, GET /admin/books, GET /shop/books, GET /users/{userId}/books. */
+export type BookFilters = {};
+/** Sorting of GET /books, GET /admin/books, GET /shop/books, GET /users/{userId}/books. */
+export type BookSort = never;
+// As a service: entityServiceBuilder<BookResource>(api, "/books")
+export type BookResource = {
+	iri: BookIri;
+	model: Book;
+	body: BookBody;
+	filters: BookFilters;
+	sortBy: BookSort;
+};
+// As a service: entityServiceBuilder<AdminBookResource>(api, "/admin/books")
+export type AdminBookResource = {
+	iri: BookIri;
+	model: Book;
+	body: AdminBookBody;
+	filters: BookFilters;
+	sortBy: BookSort;
+};
+// As a service: entityServiceBuilder<UserBookResource>(api, \`/users/\${userId}/books\`)
+export type UserBookResource = {
+	iri: BookIri;
+	model: Book;
+	body: UserBookBody;
+	filters: BookFilters;
+	sortBy: BookSort;
+};
+`),
+		);
+		assert.ok(
+			generateTypes(library, undefined, false, {
+				types: { "BookBody.token": '"none" | string' },
+				skip: ["AdminBookBody.secret"],
+			}).includes(`export type BookBody = WriteBody<Book> & {
+	token?: "none" | string;
+	coupon?: string;
+};
+/** Taken by POST /admin/books. */
+export type AdminBookBody = WriteBody<Book>;
+`),
+		);
+	});
+
+	test("should require in a body that routes share what each of them requires", () => {
+		const text = { type: "string" };
+		const properties = { title: text, price: text };
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/books/sell": { post: taking(reference("Book-sale")) },
+				"/books/move": {
+					patch: taking({
+						allOf: [reference("Book-draft"), { required: ["title"] }],
+					}),
+				},
+				"/books/plan": { patch: taking(reference("Book-sale")) },
+				"/books/draft": { post: taking(reference("Book-draft")) },
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { summary: text } },
+					"Book-draft": { type: "object", properties },
+					"Book-sale": { type: "object", required: ["title"], properties },
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`/** Taken by POST /books/draft. */
+export type BookDraftBody = {
+	title?: string;
+	price?: string;
+};
+/** Taken by PATCH /books/plan. */
+export type BookPlanBody = BookDraftBody;
+/** Taken by PATCH /books/move. */
+export type BookMoveBody = {
+	title: string;
+	price?: string;
+};
+/** Taken by POST /books/sell. */
+export type BookSellBody = BookMoveBody;
+`),
+		);
 	});
 
 	test("should write what a body holds as it is sent", () => {
@@ -1240,9 +1726,1159 @@ export type ReviewResource = {
 		);
 	});
 
+	test("should write each member of a union once", () => {
+		const text = { type: "string" };
+		const company = {
+			anyOf: [reference("Company-user.register"), iri, { type: "null" }],
+		};
+		const generated = generateTypes(
+			{
+				paths: {
+					"/companies/{id}": item("Company.jsonld"),
+					"/users/{id}": item("User.jsonld"),
+					"/register": {
+						post: { requestBody: content("User-user.register") },
+					},
+				},
+				components: {
+					schemas: {
+						"Company.jsonld": { type: "object", properties: { name: text } },
+						"Company-user.register": {
+							type: "object",
+							properties: { name: text },
+						},
+						"User.jsonld": { type: "object", properties: { email: text } },
+						"User-user.register": {
+							type: "object",
+							properties: {
+								company,
+								companies: { type: "array", items: company },
+								size: {
+									oneOf: [
+										{ type: ["string", "integer"] },
+										{ type: "number" },
+										{ enum: ["small", "large"] },
+										{ allOf: [{ enum: ["large"] }] },
+									],
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				supportedClass: [
+					{ "@id": "#Company", title: "Company" },
+					{
+						"@id": "#User",
+						title: "User",
+						supportedProperty: ["company", "companies"].map((title) => ({
+							title,
+							property: { range: "#Company" },
+						})),
+					},
+				],
+			},
+		);
+
+		assert.ok(
+			generated.includes(`export type UserRegisterBody = {
+	company?: CompanyIri | {
+		name?: string;
+	} | null;
+	companies?: readonly (CompanyIri | {
+		name?: string;
+	} | null)[];
+	size?: string | number | "small" | "large";
+};
+`),
+		);
+	});
+
+	test("should not take for a union the alternatives that only constrain a value", () => {
+		const text = { type: "string" };
+		const either = {
+			anyOf: [{ required: ["title"] }, { required: ["contact"] }],
+		};
+		const contact = {
+			...text,
+			oneOf: [{ ...text, format: "email" }, { format: "uri" }],
+		};
+		const code = { oneOf: [text, { type: "integer" }], anyOf: [{}, {}] };
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/books/bulk": {
+					post: taking(listOf({ allOf: [reference("Book-write"), either] })),
+					patch: taking(listOf({ ...reference("Book-write"), ...either })),
+				},
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { contact, code } },
+					"Book-write": {
+						type: "object",
+						required: ["title"],
+						properties: { title: text, contact },
+					},
+				},
+			},
+		});
+
+		assert.match(
+			generated,
+			/export type Book = \{\n\treadonly contact: string;\n\treadonly code: string \| number;/,
+		);
+		assert.match(
+			generated,
+			/export type BookBulkCreateBody = \{\n\ttitle: string;\n\tcontact\?: string;\n\}\[\];/,
+		);
+		assert.match(
+			generated,
+			/export type BookBulkUpdateBody = \{\n\ttitle\?: string;\n\tcontact\?: string;\n\}\[\];/,
+		);
+	});
+
+	test("should write a body that is a list, with what the route adds to its elements", () => {
+		const text = { type: "string" };
+		const id = { type: "integer" };
+		const identified = (name: string) =>
+			listOf({
+				allOf: [
+					reference(name),
+					{ type: "object", required: ["id"], properties: { id } },
+				],
+			});
+		const patching = (schema: object) => ({
+			patch: taking(schema, "application/merge-patch+json"),
+		});
+		const book = {
+			type: "object",
+			required: ["title"],
+			properties: {
+				id: { ...id, readOnly: true },
+				title: text,
+				tags: listOf(text),
+				format: {
+					type: "object",
+					required: ["width"],
+					properties: { width: id, height: id },
+				},
+				sequel: reference("Book-write"),
+			},
+		};
+		const lists: OpenApiDocument = {
+			paths: {
+				"/authors": {
+					...listed("Author.jsonld"),
+					post: taking(listOf(reference("Author"))),
+				},
+				"/authors/{id}": item("Author.jsonld"),
+				"/authors/{authorId}/books": {
+					...listed("Book.jsonld"),
+					post: taking(listOf(reference("Book-author.write"))),
+				},
+				"/books": {
+					...listed("Book.jsonld"),
+					post: taking(reference("Book-write")),
+				},
+				"/books/{id}": {
+					...item("Book.jsonld"),
+					...patching(reference("Book-write")),
+				},
+				"/books/bulk": {
+					post: taking(listOf(reference("Book-write"))),
+					...patching(identified("Book-write")),
+				},
+				"/books/import": { post: taking(reference("BookLines")) },
+				"/tags": {
+					...listed("Tag.jsonld"),
+					post: taking(reference("Tag.TagInput")),
+				},
+				"/tags/{id}": item("Tag.jsonld"),
+				"/tags/bulk": {
+					post: taking(listOf(reference("Tag.TagInput"))),
+					...patching(identified("Tag.TagInput")),
+				},
+			},
+			components: {
+				schemas: {
+					"Author.jsonld": { type: "object", properties: { name: text } },
+					Author: { type: "object", properties: { name: text } },
+					"Book.jsonld": { type: "object", properties: book.properties },
+					"Book-write": book,
+					"Book-author.write": {
+						type: "object",
+						required: ["position"],
+						properties: { position: id },
+					},
+					BookLines: listOf(reference("Book-write")),
+					"Tag.jsonld": { type: "object", properties: { label: text } },
+					"Tag.TagInput": { type: "object", properties: { label: text } },
+				},
+			},
+		};
+		const generated = generateTypes(lists);
+
+		assert.ok(
+			generated.includes(`/** List taken by POST /books/bulk. */
+export type BookBulkCreateBody = {
+	title: string;
+	tags?: readonly string[];
+	format?: {
+		width: number;
+		height?: number;
+	};
+	sequel?: BookIri;
+}[];
+/** List taken by POST /books/import. */
+export type BookImportBody = BookBulkCreateBody;
+/** List taken by PATCH /books/bulk. */
+export type BookBulkUpdateBody = {
+	id: number;
+	title?: string;
+	tags?: readonly string[];
+	format?: {
+		width?: number;
+		height?: number;
+	};
+	sequel?: BookIri;
+}[];
+`),
+		);
+		assert.ok(
+			generated.includes(`/** List taken by POST /tags/bulk. */
+export type TagBulkCreateBody = {
+	label: string;
+}[];
+/** List taken by PATCH /tags/bulk. */
+export type TagBulkUpdateBody = {
+	id: number;
+	label?: string;
+}[];
+`),
+		);
+		assert.deepEqual(
+			[...generated.matchAll(/^export type (\w+Body)\b/gm)].map(
+				([, name]) => name,
+			),
+			[
+				"AuthorListBody",
+				"AuthorBookListBody",
+				"BookBulkCreateBody",
+				"BookImportBody",
+				"BookBulkUpdateBody",
+				"TagBulkCreateBody",
+				"TagBulkUpdateBody",
+			],
+		);
+		assert.doesNotMatch(generated, /body: |TagInput/);
+	});
+
+	test("should read the elements of a list however the documentation puts them together", () => {
+		const id = { type: "integer" };
+		const identity = { type: "object", required: ["id"], properties: { id } };
+		const elements = {
+			added: { allOf: [reference("Book-write"), identity] },
+			based: {
+				allOf: [
+					reference("HydraItemBaseSchema"),
+					reference("Identified"),
+					reference("Book-write"),
+				],
+			},
+			beside: { ...identity, ...reference("Book-write") },
+			extended: reference("BookChange"),
+			first: { allOf: [identity, reference("Book-write")] },
+			required: { allOf: [reference("Book-write"), { required: ["id"] }] },
+			union: { allOf: [{ oneOf: [reference("Book-write"), iri] }, identity] },
+			variant: { ...identity, oneOf: [reference("Book-write"), iri] },
+		};
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				...Object.fromEntries(
+					Object.entries(elements).map(([name, element]) => [
+						`/books/${name}`,
+						{ patch: taking(listOf(element)) },
+					]),
+				),
+			},
+			components: {
+				schemas: {
+					HydraItemBaseSchema: {
+						type: "object",
+						required: ["@id"],
+						properties: { "@id": { type: "string", readOnly: true } },
+					},
+					Identified: identity,
+					BookChange: {
+						allOf: [reference("Book-write"), reference("Identified")],
+					},
+					"Book.jsonld": { type: "object", properties: { id } },
+					"Book-write": {
+						type: "object",
+						required: ["title"],
+						properties: {
+							id: { ...id, readOnly: true },
+							title: { type: "string" },
+							shelf: { type: ["string", "null"] },
+						},
+					},
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`/** List taken by PATCH /books/added. */
+export type BookAddedBody = {
+	id: number;
+	title?: string;
+	shelf?: string | null;
+}[];
+/** List taken by PATCH /books/based. */
+export type BookBasedBody = BookAddedBody;
+/** List taken by PATCH /books/beside. */
+export type BookBesideBody = BookAddedBody;
+/** List taken by PATCH /books/extended. */
+export type BookExtendedBody = BookAddedBody;
+/** List taken by PATCH /books/first. */
+export type BookFirstBody = BookAddedBody;
+/** List taken by PATCH /books/required. */
+export type BookRequiredBody = BookAddedBody;
+/** List taken by PATCH /books/union. */
+export type BookUnionBody = ((BookIri | {
+	title?: string;
+	shelf?: string | null;
+} | AnyIri) & {
+	id: number;
+})[];
+/** List taken by PATCH /books/variant. */
+export type BookVariantBody = BookUnionBody;
+`),
+		);
+	});
+
+	test("should take what identifies the elements of a list, even when the component only returns it", () => {
+		const text = { type: "string" };
+		const id = { type: "integer", readOnly: true };
+		const generated = generateTypes({
+			paths: {
+				"/books/{bookId}": item("Book.jsonld"),
+				"/books/bulk": {
+					post: taking(listOf(reference("Book"))),
+					put: taking(listOf(reference("Book-write"))),
+					patch: taking(listOf(reference("Book"))),
+				},
+				"/books/sync": {
+					patch: taking(
+						listOf({
+							allOf: [
+								reference("Book"),
+								{
+									required: ["@id", "shelf", "reason"],
+									properties: {
+										"@id": text,
+										"@type": { ...text, readOnly: true },
+										shelf: { type: ["string", "null"] },
+										note: text,
+									},
+								},
+							],
+						}),
+					),
+				},
+				"/shelves/{code}": item("Shelf.jsonld"),
+				"/shelves/bulk": { patch: taking(listOf(reference("Shelf-write"))) },
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { id, title: text } },
+					Book: {
+						type: "object",
+						required: ["title"],
+						properties: { id, title: text },
+					},
+					"Book-write": {
+						type: "object",
+						required: ["title"],
+						properties: { title: text },
+					},
+					"Shelf.jsonld": {
+						type: "object",
+						properties: { id, code: text, label: text },
+					},
+					"Shelf-write": { type: "object", properties: { label: text } },
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`export type BookBulkCreateBody = {
+	title: string;
+}[];
+/** List taken by PUT /books/bulk. */
+export type BookBulkReplaceBody = {
+	id?: number;
+	title: string;
+}[];
+/** List taken by PATCH /books/bulk. */
+export type BookBulkUpdateBody = {
+	id?: number;
+	title?: string;
+}[];
+/** List taken by PATCH /books/sync. */
+export type BookSyncBody = {
+	"@id": BookIri;
+	shelf: string | null;
+	note?: string;
+	reason: unknown;
+	id?: number;
+	title?: string;
+}[];
+`),
+		);
+		assert.ok(
+			generated.includes(
+				"export type ShelfBulkBody = {\n\tcode?: string;\n\tlabel?: string;\n}[];",
+			),
+		);
+	});
+
+	test("should write a list whose elements are no component of a resource", () => {
+		const text = { type: "string" };
+		const id = { type: "integer" };
+		const status = { type: "string", enum: ["draft", "sold"] };
+		const inline = {
+			type: "object",
+			required: ["id", "shelf"],
+			properties: {
+				id,
+				shelf: { type: ["string", "null"] },
+				size: {
+					type: "object",
+					required: ["width"],
+					properties: { width: id },
+				},
+				status,
+				sequel: reference("Book.jsonld"),
+				"@type": { ...text, readOnly: true },
+			},
+		};
+		const written = `{ id: number; shelf: string | null; size?: { width: number; }; status?: "draft" | "sold"; sequel?: BookIri | { id?: number; title?: string; }; }`;
+		const generated = generateTypes({
+			paths: {
+				"/books": listed("Book.jsonld"),
+				"/books/{id}": item("Book.jsonld"),
+				"/books/anything": { post: taking(listOf({})) },
+				"/books/missing": { post: taking(listOf(reference("Book"))) },
+				"/books/archive": { post: taking(listOf(iri)) },
+				"/books/order": { put: taking(listOf(id)) },
+				"/books/search": { post: taking(inline) },
+				"/books/slots": {
+					put: taking(listOf({ ...inline, nullable: true })),
+				},
+				"/books/status": { patch: taking(listOf(inline)) },
+				"/books/steps": { post: taking(reference("Steps")) },
+				"/books/{id}/authors": {
+					put: taking(listOf({ oneOf: [inline, iri] })),
+				},
+				"/import": { post: taking(listOf(reference("ImportLine"))) },
+				"/ping": { post: taking(listOf(id)) },
+				"/scan": { post: taking(listOf(reference("Book.Scan"))) },
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { id, title: text } },
+					"Book.Scan": { type: "object", properties: { barcode: text } },
+					ImportLine: { type: "object", properties: { isbn: text } },
+					Status: status,
+					Steps: listOf(reference("Status")),
+				},
+			},
+		});
+
+		assert.deepEqual(
+			[
+				...generated.matchAll(
+					/\/\*\* (.*aken.*) \*\/\nexport type (\w+) = ([^;]*(?:;\n\t[^;]*)*(?:;\n\}.*)?);/g,
+				),
+			].map(([, comment, name, type]) => [
+				comment,
+				`${name} = ${type.replace(/\s+/g, " ")}`,
+			]),
+			[
+				["List taken by POST /books/archive.", "BookArchiveBody = AnyIri[]"],
+				[
+					"List taken by PUT /books/{id}/authors.",
+					`BookAuthorsBody = (${written} | AnyIri)[]`,
+				],
+				["List taken by PUT /books/order.", "BookOrderBody = number[]"],
+				["List taken by POST /scan.", "BookScanBody = { barcode: string; }[]"],
+				[
+					"List taken by PUT /books/slots.",
+					`BookSlotsBody = (${written} | null)[]`,
+				],
+				["List taken by PATCH /books/status.", `BookStatusBody = ${written}[]`],
+				[
+					"List taken by POST /books/steps.",
+					'BookStepsBody = ("draft" | "sold")[]',
+				],
+				["Taken as a list by POST /import.", "ImportLine = { isbn: string; }"],
+			],
+		);
+	});
+
+	test("should give a list to the resource of its elements, else to the last one in its path", () => {
+		const text = { type: "string" };
+		const ordering = { put: taking(listOf({ type: "integer" })) };
+		const generated = generateTypes({
+			paths: {
+				"/authors/{id}": item("Author.jsonld"),
+				"/authors/order": ordering,
+				"/authors/{authorId}/books/order": ordering,
+				"/books/{id}": item("Book.jsonld"),
+				"/books/novels": { post: taking(listOf(reference("Novel-write"))) },
+				"/library/books/{id}": item("LibraryBook.jsonld"),
+				"/library/books/order": ordering,
+				"/novels/{id}": item("Novel.jsonld"),
+			},
+			components: {
+				schemas: {
+					"Author.jsonld": { type: "object", properties: { name: text } },
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book-write": { type: "object", properties: { title: text } },
+					"LibraryBook.jsonld": { type: "object", properties: { shelf: text } },
+					"Novel.jsonld": { type: "object", properties: { genre: text } },
+					"Novel-write": {
+						allOf: [
+							reference("Book-write"),
+							{ type: "object", properties: { genre: text } },
+						],
+					},
+				},
+			},
+		});
+
+		assert.deepEqual(generated.match(/\w+(?:Body|Resource)(?= =)/g), [
+			"AuthorOrderBody",
+			"AuthorResource",
+			"AuthorBookOrderBody",
+			"BookResource",
+			"LibraryBookOrderBody",
+			"LibraryBookResource",
+			"BookNovelListBody",
+			"NovelResource",
+		]);
+	});
+
+	test("should require what an input class declares without a default, and in a resource it holds what its writes require", () => {
+		const text = { type: "string" };
+		const nullable = { type: ["string", "null"] };
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/books/import": { post: taking(listOf(reference("ImportLine"))) },
+				"/books/move": { patch: taking(listOf(reference("ImportLine"))) },
+				"/books/sync": {
+					post: taking(
+						listOf({
+							...reference("ImportLine"),
+							properties: { row: { type: "integer" } },
+						}),
+					),
+				},
+				"/imports/preview": { post: taking(reference("ImportLine")) },
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": {
+						type: "object",
+						properties: { id: { type: "integer" }, title: text },
+					},
+					"Book-write": {
+						type: "object",
+						required: ["title"],
+						properties: { title: text, subtitle: text },
+					},
+					ImportLine: {
+						type: "object",
+						required: ["reason"],
+						properties: {
+							row: { type: "integer", readOnly: true },
+							isbn: text,
+							copies: { type: "integer", default: 1 },
+							comment: nullable,
+							reason: nullable,
+							book: reference("Book-write"),
+						},
+					},
+				},
+			},
+		});
+		const line = `
+	isbn: string;
+	copies?: number;
+	comment?: string | null;
+	reason: string;
+	book: BookIri | {
+		title: string;
+		subtitle?: string;
+	};
+}`;
+
+		assert.ok(generated.includes(`export type BookImportBody = {${line}[];`));
+		assert.ok(
+			generated.includes(
+				`/** List taken by PATCH /books/move. */\nexport type BookMoveBody = BookImportBody;`,
+			),
+		);
+		assert.ok(
+			generated.includes(
+				`/** Taken by POST /imports/preview. */\nexport type ImportLine = {${line};`,
+			),
+		);
+		assert.ok(
+			generated.includes(
+				`export type BookSyncBody = {\n\trow?: number;${line}[];`,
+			),
+		);
+	});
+
+	test("should find on its resource the target of a relation that an input class holds", () => {
+		const draft = { type: "object", properties: { author: iri } };
+		const supportedProperty = [
+			{ title: "author", property: { range: "#Author" } },
+		];
+		const generated = generateTypes(
+			{
+				paths: {
+					"/authors/{id}": item("Author.jsonld"),
+					"/books/{id}": item("Book.jsonld"),
+					"/books/draft": { post: taking(reference("Book.BookDraft")) },
+					"/books/import": {
+						post: taking(listOf(reference("Book.BookDraft"))),
+					},
+					"/books/scan": { post: taking(listOf(reference("Scan"))) },
+					"/visits": {
+						post: taking({ ...reference("Visit"), required: ["author"] }),
+					},
+				},
+				components: {
+					schemas: {
+						"Author.jsonld": { type: "object", properties: {} },
+						"Book.jsonld": draft,
+						"Book.BookDraft": draft,
+						Scan: draft,
+						Visit: draft,
+					},
+				},
+			},
+			{
+				supportedClass: [
+					{ "@id": "#Author", title: "Author" },
+					{ "@id": "#Book", title: "Book", supportedProperty },
+					{ "@id": "#Visit", title: "Visit", supportedProperty },
+				],
+			},
+		);
+
+		assert.deepEqual(
+			[
+				...generated.matchAll(/^export type (\w+) = \{\n\tauthor: (.*);$/gm),
+			].map(([, name, type]) => [name, type]),
+			[
+				["BookImportBody", "AuthorIri"],
+				["BookScanBody", "AnyIri"],
+				["BookDraft", "AuthorIri"],
+				["Visit", "AuthorIri"],
+			],
+		);
+	});
+
+	test("should tell apart the bodies that would have the same name", () => {
+		const text = { type: "string" };
+		const generated = generateTypes({
+			paths: {
+				"/authors/{id}": item("Author.jsonld"),
+				"/authors/{authorId}/books": {
+					...listed("Book.jsonld"),
+					post: { requestBody: content("Book-author.write") },
+					patch: taking(listOf(reference("Book-summary"))),
+				},
+				"/books": listed("Book.jsonld"),
+				"/books/{id}": item("Book.jsonld"),
+				"/books/cover": {
+					post: taking(listOf(reference("Book-cover.create"))),
+				},
+				"/books/{id}/cover": {
+					post: { requestBody: content("Book-cover.create") },
+					put: { requestBody: content("Book-cover.replace") },
+				},
+				"/books/note": { post: { requestBody: content("Book-note.create") } },
+				"/books/{id}/note": {
+					patch: { requestBody: content("Book-note.update") },
+				},
+				"/book_ratings/{id}": item("BookRating.jsonld"),
+				"/books/{id}/rating": {
+					put: taking(listOf(reference("Book-summary"))),
+				},
+				"/books/search": {
+					get: { requestBody: content("Book-search") },
+					post: { requestBody: content("Book-search.advanced") },
+				},
+				"/books/stamp": {
+					patch: { requestBody: content("Book-book.stamp.jsonMergePatch") },
+				},
+				"/books/{id}/stamp": {
+					patch: taking({
+						allOf: [
+							reference("Book-book.stamp.replace.jsonMergePatch"),
+							{ required: ["inks"] },
+						],
+					}),
+				},
+				"/books/{id}/summary": {
+					post: { requestBody: content("Book-summary") },
+					put: { requestBody: content("Book-summary") },
+				},
+				"/books/{id}/summary/draft": {
+					patch: { requestBody: content("Book-summary") },
+				},
+				"/shop_books/{id}": item("ShopBook.jsonld"),
+				"/shops/{shopId}/books": {
+					post: { requestBody: content("Book-shop.write") },
+					put: { requestBody: content("Book-shop.replace") },
+				},
+				"/stores/{storeId}/books": {
+					...listed("Book.jsonld"),
+					post: { requestBody: content("Book-store.write") },
+					put: { requestBody: content("Book-store.replace") },
+				},
+			},
+			components: {
+				schemas: {
+					"Author.jsonld": { type: "object", properties: { name: text } },
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book-author.write": { type: "object", properties: { role: text } },
+					"Book-cover.create": { type: "object", properties: { file: text } },
+					"Book-cover.replace": { type: "object", properties: { url: text } },
+					"Book-note.create": { type: "object", properties: { quote: text } },
+					"Book-note.update": { type: "object", properties: { page: text } },
+					"BookRating.jsonld": { type: "object", properties: { stars: text } },
+					"Book-search": { type: "object", properties: { query: text } },
+					"Book-search.advanced": {
+						type: "object",
+						properties: { queries: text },
+					},
+					"Book-shop.write": { type: "object", properties: { price: text } },
+					"Book-shop.replace": { type: "object", properties: { cost: text } },
+					"Book-book.stamp.jsonMergePatch": {
+						type: "object",
+						properties: { ink: text },
+					},
+					"Book-book.stamp.replace.jsonMergePatch": {
+						type: "object",
+						properties: { inks: text },
+					},
+					"Book-store.write": { type: "object", properties: { row: text } },
+					"Book-store.replace": { type: "object", properties: { rows: text } },
+					"Book-summary": {
+						type: "object",
+						required: ["text"],
+						properties: { text },
+					},
+					"ShopBook.jsonld": { type: "object", properties: { stock: text } },
+				},
+			},
+		});
+
+		assert.deepEqual(
+			[
+				...generated.matchAll(
+					/\/\*\* (.*aken.*) \*\/\nexport type (\w+) = \{\n\t(.*)\n/g,
+				),
+			].map(([, comment, name, property]) => [name, comment, property]),
+			[
+				[
+					"AuthorBookBody",
+					"Taken by POST /authors/{authorId}/books.",
+					"role?: string;",
+				],
+				[
+					"AuthorBookListBody",
+					"List taken by PATCH /authors/{authorId}/books.",
+					"text?: string;",
+				],
+				[
+					"BookCoverCreateBody",
+					"Taken by POST /books/{id}/cover.",
+					"file?: string;",
+				],
+				[
+					"BookCoverListBody",
+					"List taken by POST /books/cover.",
+					"file?: string;",
+				],
+				[
+					"BookCoverReplaceBody",
+					"Taken by PUT /books/{id}/cover.",
+					"url?: string;",
+				],
+				["BookNoteCreateBody", "Taken by POST /books/note.", "quote?: string;"],
+				[
+					"BookNoteUpdateBody",
+					"Taken by PATCH /books/{id}/note.",
+					"page?: string;",
+				],
+				[
+					"BookRatingListBody",
+					"List taken by PUT /books/{id}/rating.",
+					"text: string;",
+				],
+				["BookSearchBody", "Taken by GET /books/search.", "query?: string;"],
+				[
+					"BookSearchCreateBody",
+					"Taken by POST /books/search.",
+					"queries?: string;",
+				],
+				[
+					"BookShopCreateBody",
+					"Taken by POST /shops/{shopId}/books.",
+					"price?: string;",
+				],
+				[
+					"BookShopReplaceBody",
+					"Taken by PUT /shops/{shopId}/books.",
+					"cost?: string;",
+				],
+				["BookStampBody", "Taken by PATCH /books/stamp.", "ink?: string;"],
+				[
+					"BookStampReplaceBody",
+					"Taken by PATCH /books/{id}/stamp.",
+					"inks: string;",
+				],
+				[
+					"BookSummaryBody",
+					"Taken by POST /books/{id}/summary, PUT /books/{id}/summary.",
+					"text: string;",
+				],
+				[
+					"BookSummaryDraftBody",
+					"Taken by PATCH /books/{id}/summary/draft.",
+					"text?: string;",
+				],
+				[
+					"StoreBookCreateBody",
+					"Taken by POST /stores/{storeId}/books.",
+					"row?: string;",
+				],
+				[
+					"StoreBookReplaceBody",
+					"Taken by PUT /stores/{storeId}/books.",
+					"rows?: string;",
+				],
+			],
+		);
+		assert.match(
+			generated,
+			/export type AuthorBookResource = \{\n\tiri: BookIri;\n\tmodel: Book;\n\tbody: AuthorBookBody;\n/,
+		);
+		assert.match(
+			generated,
+			/export type StoreBookResource = \{\n\tiri: BookIri;\n\tmodel: Book;\n\tbody: StoreBookCreateBody;\n/,
+		);
+	});
+
+	test("should not name a route after a class that another route only creates, unless its segment does", () => {
+		const text = { type: "string" };
+		const creating = (name: string) => ({
+			post: { responses: { "201": content(name) } },
+		});
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/books/bulk": { post: taking(listOf(reference("Book.jsonld"))) },
+				"/books/order": { put: taking(listOf({ type: "integer" })) },
+				"/nations": listed("Country.jsonld"),
+				"/nations/{code}/books/order": {
+					put: taking(listOf({ type: "string" })),
+				},
+				"/tasks/bulk": creating("TaskBulk.jsonld"),
+				"/tasks/order": creating("TaskOrder.jsonld"),
+				"/entries": creating("Entry.jsonld"),
+				"/events/{eventId}/entries": { put: taking(listOf(iri)) },
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Country.jsonld": { type: "object", properties: { name: text } },
+					"Entry.jsonld": { type: "object", properties: { name: text } },
+					"TaskBulk.jsonld": { type: "object", properties: { count: text } },
+					"TaskOrder.jsonld": { type: "object", properties: { count: text } },
+				},
+			},
+		});
+
+		assert.deepEqual(generated.match(/\w+Body(?= =)/g), [
+			"BookBulkBody",
+			"BookOrderBody",
+			"CountryBookOrderBody",
+			"EventEntryListBody",
+		]);
+	});
+
+	test("should write what a route adds to the body of a resource, and to a class that is none", () => {
+		const text = { type: "string" };
+		const token = {
+			type: "object",
+			required: ["token"],
+			properties: { token: text },
+		};
+		const generated = generateTypes({
+			paths: {
+				"/books": { post: taking(reference("Book-write")) },
+				"/books/{id}": item("Book.jsonld"),
+				"/books/register": {
+					post: taking({
+						nullable: true,
+						allOf: [reference("Book-write"), token],
+					}),
+				},
+				"/books/{id}/publish": {
+					patch: taking({ allOf: [reference("Book-write"), token] }),
+				},
+				"/books/submit": {
+					post: taking({
+						allOf: [reference("Book-write"), { required: ["subtitle"] }],
+					}),
+				},
+				"/books/move": {
+					patch: taking({
+						allOf: [reference("Book-write"), { required: ["id"] }],
+					}),
+				},
+				"/books/stats": {
+					get: { responses: { "200": content("Stats") } },
+					patch: taking({ allOf: [reference("Stats"), token] }),
+				},
+				"/reports/{id}": item("Report.jsonld"),
+				"/scans": {
+					post: taking({ ...reference("Scan"), required: ["code"] }),
+				},
+				"/scans/bulk": {
+					post: taking(listOf({ allOf: [reference("Scan"), token] })),
+				},
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book-write": {
+						type: "object",
+						required: ["title"],
+						properties: {
+							id: { type: "integer", readOnly: true },
+							title: text,
+							subtitle: text,
+						},
+					},
+					Scan: {
+						type: "object",
+						properties: { barcode: text, code: { type: ["string", "null"] } },
+					},
+					Stats: { type: "object", properties: { total: text } },
+					"Report.jsonld": {
+						type: "object",
+						properties: { stats: reference("Stats") },
+					},
+				},
+			},
+		});
+
+		assert.ok(
+			generated.includes(`/** Taken by PATCH /books/move. */
+export type BookMoveBody = {
+	id: number;
+	title?: string;
+	subtitle?: string;
+};
+/** Taken by PATCH /books/{id}/publish. */
+export type BookPublishBody = {
+	token: string;
+	title?: string;
+	subtitle?: string;
+};
+/** Taken by POST /books/register. */
+export type BookRegisterBody = {
+	token: string;
+	title: string;
+	subtitle?: string;
+};
+/** Taken by PATCH /books/stats. */
+export type BookStatsBody = {
+	token: string;
+	total?: string;
+};
+/** Taken by POST /books/submit. */
+export type BookSubmitBody = {
+	subtitle: string;
+	title: string;
+};
+`),
+		);
+		assert.ok(
+			generated.includes(
+				"/** Returned by GET /books/stats. */\nexport type Stats = {\n\ttotal: string;\n};",
+			),
+		);
+		assert.ok(
+			generated.includes(
+				"/** Taken by POST /scans. */\nexport type Scan = {\n\tbarcode: string;\n\tcode?: string | null;\n};",
+			),
+		);
+		assert.doesNotMatch(generated, /scans\/bulk/);
+	});
+
+	test("should keep the types of a route whose name another type of the route has", () => {
+		const text = { type: "string" };
+		const members = listed("Book.jsonld-book.list");
+		const generated = generateTypes({
+			paths: {
+				"/books": members,
+				"/books/{id}": item("Book.jsonld-book.read"),
+				"/books/latest": item("Book.jsonld-book.card"),
+				"/books/stats": item("Book.jsonld-book.card"),
+				"/books/popular": item("Book.jsonld-book.count"),
+				"/books/{id}/stats": item("Book.jsonld-book.count"),
+				"/companies": listed("Company.jsonld"),
+				"/companies/{id}": item("Company.jsonld"),
+				"/companies/{companyId}/books": {
+					...members,
+					post: { responses: { "201": content("Book.jsonld-book.created") } },
+				},
+			},
+			components: {
+				schemas: {
+					"Book.jsonld-book.card": {
+						type: "object",
+						properties: { cover: text },
+					},
+					"Book.jsonld-book.count": {
+						type: "object",
+						properties: { count: text },
+					},
+					"Book.jsonld-book.list": {
+						type: "object",
+						properties: { title: text },
+					},
+					"Book.jsonld-book.read": {
+						type: "object",
+						properties: { title: text, summary: text },
+					},
+					"Book.jsonld-book.created": {
+						type: "object",
+						properties: { reference: text },
+					},
+					"Company.jsonld": { type: "object", properties: { name: text } },
+				},
+			},
+		});
+
+		assert.match(
+			generated,
+			/\/\*\* Returned by GET \/books, GET \/companies\/\{companyId\}\/books\. \*\/\nexport type BookList = /,
+		);
+		assert.match(
+			generated,
+			/\/\*\* Returned by POST \/companies\/\{companyId\}\/books\. \*\/\nexport type CompanyBook = /,
+		);
+		assert.match(
+			generated,
+			/\/\*\* Returned by GET \/books\/latest\. \*\/\nexport type BookLatest = [^]*\nexport type BookStats = BookLatest;\n/,
+		);
+		assert.match(
+			generated,
+			/\/\*\* Returned by GET \/books\/popular, GET \/books\/\{id\}\/stats\. \*\/\nexport type BookPopular = /,
+		);
+		assert.match(
+			generated,
+			/export type CompanyBookResource = \{\n\tiri: BookIri;\n\tmodel: Book;\n\tcollection: BookList;\n/,
+		);
+	});
+
+	test("should put the resource first in the name of a route that a class has", () => {
+		const text = { type: "string" };
+		const generated = generateTypes({
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/authors/{authorId}/books": listed("Book.jsonld-author.read"),
+				"/ranking": item("AuthorBook"),
+			},
+			components: {
+				schemas: {
+					AuthorBook: { type: "object", properties: { rank: text } },
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book.jsonld-author.read": {
+						type: "object",
+						properties: { role: text },
+					},
+				},
+			},
+		});
+
+		assert.match(
+			generated,
+			/\/\*\* Returned by GET \/authors\/\{authorId\}\/books\. \*\/\nexport type BookAuthor = /,
+		);
+		assert.match(
+			generated,
+			/\/\*\* Returned by GET \/ranking\. \*\/\nexport type AuthorBook = /,
+		);
+	});
+
+	test("should write a component that holds itself through a list or a map", () => {
+		const generated = generateTypes({
+			paths: { "/books/{id}": item("Book.jsonld") },
+			components: {
+				schemas: {
+					"Book.jsonld": {
+						type: "object",
+						properties: {
+							content: reference("Json"),
+							price: reference("Price"),
+						},
+					},
+					Json: {
+						oneOf: [
+							{ type: "string" },
+							reference("JsonList"),
+							{ type: "object", additionalProperties: reference("Json") },
+						],
+					},
+					JsonList: listOf(reference("Json")),
+					Price: { oneOf: [{ type: "number" }, reference("PriceRange")] },
+					PriceRange: {
+						type: "object",
+						properties: { from: reference("Price") },
+					},
+				},
+			},
+		});
+
+		assert.match(
+			generated,
+			/\treadonly content: string \| unknown\[\] \| \{ \[key: string\]: unknown \};/,
+		);
+		assert.match(
+			generated,
+			/\treadonly price: number \| \{\n\t\tfrom: number \| \{ \[key: string\]: unknown \};\n\t\};/,
+		);
+	});
+
 	test("should keep apart the objects that only differ by what they take", () => {
 		const text = { type: "string" };
 		const secret = { ...text, writeOnly: true };
+		const email = { type: ["string", "null"] };
 		const objects: OpenApiDocument = {
 			paths: {
 				"/settings": {
@@ -1251,6 +2887,8 @@ export type ReviewResource = {
 					},
 					put: { requestBody: content("Settings-settings.write") },
 				},
+				"/drafts": { post: { requestBody: content("Letter-draft") } },
+				"/letters": { post: { requestBody: content("Letter-send") } },
 				"/login": { post: { requestBody: content("Credentials-login") } },
 				"/reset": { post: { requestBody: content("Credentials-reset") } },
 			},
@@ -1263,6 +2901,12 @@ export type ReviewResource = {
 					"Settings-settings.write": {
 						type: "object",
 						properties: { email: text, currentPassword: secret },
+					},
+					"Letter-draft": { type: "object", properties: { email } },
+					"Letter-send": {
+						type: "object",
+						required: ["email"],
+						properties: { email },
 					},
 					"Credentials-login": {
 						type: "object",
@@ -1279,7 +2923,22 @@ export type ReviewResource = {
 
 		assert.deepEqual(
 			[...generated.matchAll(/export type (\w+) = /g)].map(([, name]) => name),
-			["CredentialsLogin", "CredentialsReset", "SettingsRead", "SettingsWrite"],
+			[
+				"CredentialsLogin",
+				"CredentialsReset",
+				"LetterDraft",
+				"LetterSend",
+				"SettingsRead",
+				"SettingsWrite",
+			],
+		);
+		assert.match(
+			generated,
+			/export type LetterDraft = \{\n\temail\?: string \| null;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type LetterSend = \{\n\temail: string;\n\};/,
 		);
 		assert.match(
 			generated,
@@ -1477,6 +3136,52 @@ export type ReviewResource = {
 		);
 	});
 
+	test("should not take for a class the component that only holds the keywords of an item", () => {
+		const text = { type: "string" };
+		const generated = generateTypes({
+			paths: {
+				"/members/{id}": item("Member.jsonld"),
+				"/members/join": {
+					post: {
+						requestBody: content("Member-join"),
+						responses: { "201": content("HydraItemBaseSchema") },
+					},
+				},
+				"/waiting_list/join": {
+					post: {
+						requestBody: content("Candidate-join"),
+						responses: { "201": content("HydraCollectionBaseSchema") },
+					},
+				},
+			},
+			components: {
+				schemas: {
+					HydraItemBaseSchema: {
+						type: "object",
+						properties: { "@context": text, "@id": text, "@type": text },
+					},
+					HydraCollectionBaseSchema: {
+						type: "object",
+						properties: { totalItems: { type: "integer" } },
+					},
+					"Member.jsonld": {
+						allOf: [
+							reference("HydraItemBaseSchema"),
+							{ type: "object", properties: { name: text } },
+						],
+					},
+					"Member-join": { type: "object", properties: { code: text } },
+					"Candidate-join": { type: "object", properties: { email: text } },
+				},
+			},
+		});
+
+		assert.deepEqual(
+			[...generated.matchAll(/^export type (\w+) /gm)].map(([, name]) => name),
+			["MemberIri", "Member", "MemberJoinBody", "MemberResource", "Candidate"],
+		);
+	});
+
 	test("should not take a route that returns another class for a resource of its own", () => {
 		const text = { type: "string" };
 		const action: OpenApiDocument = {
@@ -1516,6 +3221,25 @@ export type ReviewResource = {
 		assert.match(
 			generated,
 			/\/\*\* Taken by POST \/visitors\/register\. \*\/\nexport type Visitor = \{\n\tcode: string;\n\temail: string;\n\};/,
+		);
+	});
+
+	test("should write a resource once when its own route returns another class", () => {
+		const generated = generateTypes({
+			paths: { "/books/{id}": item("Book.BookOutput.jsonld") },
+			components: {
+				schemas: {
+					"Book.BookOutput.jsonld": {
+						type: "object",
+						properties: { title: { type: "string" } },
+					},
+				},
+			},
+		});
+
+		assert.deepEqual(
+			[...generated.matchAll(/^export type (\w+) /gm)].map(([, name]) => name),
+			["BookIri", "Book", "BookResource"],
 		);
 	});
 
@@ -1563,9 +3287,14 @@ export type ReviewResource = {
 				"/employees": listed("Employee.jsonld-list"),
 				"/employees/{id}": item("Employee.jsonld-read"),
 				"/stats": item("Stats.jsonld"),
+				"/dashboard": item("Dashboard.jsonld"),
 			},
 			components: {
 				schemas: {
+					"Dashboard.jsonld": {
+						type: "object",
+						properties: { stats: reference("Stats.jsonld") },
+					},
 					"Employee.jsonld-read": {
 						type: "object",
 						properties: { buddy: reference("Employee.jsonld-list") },
@@ -1588,6 +3317,10 @@ export type ReviewResource = {
 			/\treadonly buddy: Embedded<\n\t\t\{\n\t\t\tmanager: Embedded<EmployeeList, EmployeeIri>;/,
 		);
 		assert.match(generated, /export type Stats = \{\n\tchild: Stats;\n\};/);
+		assert.match(
+			generated,
+			/export type Dashboard = \{\n\tstats: \{\n\t\tchild: Stats;\n\t\};\n\};/,
+		);
 	});
 
 	test("should write a valid file from an unusual document", () => {
@@ -1995,6 +3728,10 @@ export type MessageResource = {
 					post: { requestBody: content("User.ResetPasswordInput-user.write") },
 				},
 				"/dashboard": item("Dashboard.jsonld"),
+				"/preferences": {
+					...item("Preferences.jsonld"),
+					put: { requestBody: content("Preferences") },
+				},
 				"/tasks/stats": {
 					get: {
 						responses: {
@@ -2034,6 +3771,20 @@ export type MessageResource = {
 							open: { type: "integer" },
 						},
 					},
+					"Preferences.jsonld": {
+						type: "object",
+						properties: {
+							pageSize: { type: "integer", default: 20 },
+							theme: { type: ["string", "null"] },
+						},
+					},
+					Preferences: {
+						type: "object",
+						properties: {
+							pageSize: { type: "integer", default: 20 },
+							theme: { type: ["string", "null"] },
+						},
+					},
 					"User.TaskStats.jsonld": {
 						type: "object",
 						properties: { count: { type: "integer" } },
@@ -2065,6 +3816,12 @@ export type UserResource = {
 /** Returned by GET /dashboard. */
 export type Dashboard = {
 	open: number;
+};
+
+/** Returned by GET /preferences. Taken by PUT /preferences. */
+export type Preferences = {
+	pageSize: number;
+	theme?: string | null;
 };
 
 /** Taken by POST /users/{id}/reset-password. */
@@ -2209,6 +3966,79 @@ export type TaskStats = {
 		assert.match(
 			generated,
 			/export type MemoIri = Iri<'api\/memos'>;\nexport type Memo = \{\n\treadonly text: string \| null;\n/,
+		);
+	});
+
+	test("should change the property of an alias in the type it stands for", () => {
+		const text = { type: "string" };
+		const list = { post: taking(listOf(reference("Book-write"))) };
+		const aliased: OpenApiDocument = {
+			paths: {
+				"/books/{id}": item("Book.jsonld"),
+				"/books/add": list,
+				"/books/bulk": list,
+			},
+			components: {
+				schemas: {
+					"Book.jsonld": { type: "object", properties: { title: text } },
+					"Book-write": {
+						type: "object",
+						properties: { title: text, note: text },
+					},
+				},
+			},
+		};
+
+		assert.ok(
+			generateTypes(aliased, undefined, false, {
+				rename: { BookBulkBody: "BookRows" },
+				types: { "BookRows.title": "'a' | 'b'" },
+				skip: ["BookBulkBody.note"],
+			}).includes(`export type BookAddBody = {
+	title?: 'a' | 'b';
+}[];
+/** List taken by POST /books/bulk. */
+export type BookRows = BookAddBody;
+`),
+		);
+		assert.ok(
+			generateTypes(aliased, undefined, false, {
+				types: { BookBulkBody: "string[]", "BookAddBody.title": "'a'" },
+				skip: ["BookAddBody.note"],
+			}).includes(`export type BookAddBody = {
+	title?: 'a';
+}[];
+/** List taken by POST /books/bulk. */
+export type BookBulkBody = string[];
+`),
+		);
+		assert.throws(
+			() =>
+				generateTypes(aliased, undefined, false, {
+					types: { "BookAddBody.title": "'a'", "BookBulkBody.title": "'b'" },
+				}),
+			{ message: "The config changes BookAddBody.title more than once" },
+		);
+		assert.throws(
+			() =>
+				generateTypes(aliased, undefined, false, {
+					types: { BookBulkBody: "string[]", "BookBulkBody.title": "'a'" },
+				}),
+			{
+				message:
+					"The generated file has no type or property named BookBulkBody.title",
+			},
+		);
+		assert.throws(
+			() =>
+				generateTypes(aliased, undefined, false, {
+					types: { "BookBulkBody.title": "'a'" },
+					skip: ["BookBulkBody"],
+				}),
+			{
+				message:
+					'"skip" leaves out what the config changes: BookBulkBody.title with BookBulkBody',
+			},
 		);
 	});
 
@@ -2526,6 +4356,7 @@ export type TaskStats = {
 		const text = { type: "string" };
 		const direction = { type: "string", enum: ["asc", "desc"] };
 		const formats = { type: "string", enum: ["hardcover", "paperback"] };
+		const dates = { anyOf: [{ format: "date" }, { format: "date-time" }] };
 		const filtered: OpenApiDocument = {
 			paths: {
 				"/books": {
@@ -2563,6 +4394,12 @@ export type TaskStats = {
 							query("order", text),
 							query("tags[][name]", text),
 							query("!status", text),
+							query("!status[]", { type: "array", items: text }),
+							query("!!shelf.name", text),
+							query("!!!label", text),
+							query("price[!gt]", text),
+							query("published", dates),
+							query("published[]", dates),
 						],
 					},
 				},
@@ -2622,6 +4459,9 @@ export type TaskStats = {
 		team?: number[];
 	};
 	order?: string;
+	"!status"?: string | string[];
+	"!!shelf.name"?: string;
+	published?: string | string[];
 };
 /** Filters of GET /shelves/{shelfId}/books. */
 export type ShelfBookFilters = {
@@ -2676,7 +4516,7 @@ export type ShelfResource = {
 };
 `),
 		);
-		assert.doesNotMatch(generated, /status|tags/);
+		assert.doesNotMatch(generated, /tags|label"|price/);
 	});
 
 	test("should give a collection that returns another class to its resource, and leave out what a filter cannot hold", () => {
@@ -2863,7 +4703,7 @@ export type CompanyUserResource = {
 			requestBody: content(body),
 			responses: { "204": {} },
 		});
-		const generated = generateTypes({
+		const team: OpenApiDocument = {
 			paths: {
 				"/companies": listed("Company.jsonld"),
 				"/companies/{id}": item("Company.jsonld"),
@@ -2872,6 +4712,35 @@ export type CompanyUserResource = {
 				"/companies/{companyId}/users": {
 					get: { ...listed("User.jsonld").get, parameters: role },
 					post: written("User-write"),
+				},
+				"/offices/{officeId}/users": {
+					get: {
+						...listed("User.jsonld").get,
+						parameters: [{ name: "floor", in: "query", schema: text }],
+					},
+				},
+				"/archive/users": {
+					...listed("User.jsonld"),
+					post: {
+						...taking(listOf(reference("User-write"))),
+						responses: { "201": content("User.jsonld") },
+					},
+				},
+				"/archive/users/{id}": { patch: written("User-archive") },
+				"/imports/users": {
+					...listed("User.jsonld"),
+					post: taking({ type: "object" }, "multipart/form-data"),
+				},
+				"/imports/users/{id}": { patch: taking(reference("User-room")) },
+				"/rooms/{roomId}/users": {
+					...listed("User.jsonld"),
+					post: written("User-write"),
+				},
+				"/rooms/{roomId}/users/{id}": {
+					patch: {
+						requestBody: content("User-room"),
+						responses: { "200": content("User.jsonld") },
+					},
 				},
 				"/teams/{teamId}/users": {
 					...listed("User.jsonld"),
@@ -2897,14 +4766,21 @@ export type CompanyUserResource = {
 					"User.jsonld": shape("name"),
 					"User-write": shape("name", "plainPassword"),
 					"User-invite": shape("email"),
+					"User-archive": shape("archivedAt"),
+					"User-room": shape("seat"),
 					"User.jsonld-admin": shape("name", "disabled"),
 					"User-admin": shape("disabled", "resetToken"),
 					"User.jsonld-support": shape("name", "locked"),
 					"User-support": shape("locked"),
 				},
 			},
-		});
+		};
+		const generated = generateTypes(team);
 
+		assert.doesNotMatch(
+			generateTypes(team, undefined, false, { skip: ["AdminUser"] }),
+			/AdminUser/,
+		);
 		assert.match(
 			generated,
 			/export type UserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: UserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
@@ -2912,6 +4788,22 @@ export type CompanyUserResource = {
 		assert.match(
 			generated,
 			/export type CompanyUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: UserBody;\n\tfilters: CompanyUserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type OfficeUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: UserBody;\n\tfilters: OfficeUserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type ArchiveUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: ArchiveUserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\toutput: false;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type ImportsUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: ImportsUserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\};/,
+		);
+		assert.match(
+			generated,
+			/export type RoomUserResource = \{\n\tiri: UserIri;\n\tmodel: User;\n\tbody: UserBody;\n\tfilters: UserFilters;\n\tsortBy: UserSort;\n\};/,
 		);
 		assert.match(
 			generated,
@@ -3001,6 +4893,8 @@ export type CompanyUserResource = {
 		});
 		const nested: OpenApiDocument = {
 			paths: {
+				"/boxes": listed("Box.jsonld"),
+				"/boxes/{boxId}/tasks": listed("Task.jsonld"),
 				"/users": listed("User.jsonld"),
 				"/users/{id}": item("User.jsonld"),
 				"/admin/users": listed("User.jsonld"),
@@ -3015,6 +4909,7 @@ export type CompanyUserResource = {
 			},
 			components: {
 				schemas: {
+					"Box.jsonld": shape("size"),
 					"User.jsonld": shape("name"),
 					"User.jsonld-admin": shape("name", "lastLogin"),
 					"Task.jsonld": shape("title"),
@@ -3058,6 +4953,10 @@ export type AdminUserResource = {
 			/\/\/ As a service: entityServiceBuilder<AdminUserResource>\(api, "\/admin\/users"\)\.sub\(userId, "tasks"\)\nexport type AdminUserTaskResource = /,
 		);
 		assert.doesNotMatch(generated, /\tnotes: /);
+		assert.doesNotMatch(
+			generated,
+			/export type BoxResource = \{(?:\n\t.*)*children/,
+		);
 
 		const shared = generateTypes({
 			...nested,
@@ -3109,11 +5008,11 @@ export type AdminUserResource = {
 			/\tchildren: \{\n\t\ttasks: TaskResource;\n\t\tarchives: TaskResource;\n\t\};/,
 		);
 
-		assert.doesNotMatch(
-			generateTypes(nested, undefined, false, {
-				skip: ["AdminUserResource.children"],
-			}),
-			/children: \{\n\t\ttasks: AdminUserTaskResource|\.sub\(userId, "tasks"\)/,
+		["AdminUserResource", "AdminUserResource.children"].forEach((skipped) =>
+			assert.doesNotMatch(
+				generateTypes(nested, undefined, false, { skip: [skipped] }),
+				/children: \{\n\t\ttasks: AdminUserTaskResource|\.sub\(userId, "tasks"\)/,
+			),
 		);
 		assert.throws(
 			() =>
@@ -3167,6 +5066,12 @@ export type AdminUserResource = {
 				get: { ...listed("User.jsonld-user.list").get, parameters: role },
 			},
 			"/user_search": listed("User.jsonld-users.list"),
+			"/users/companies": {
+				get: {
+					...listed("User.jsonld").get,
+					parameters: [{ name: "company", in: "query", schema: text }],
+				},
+			},
 			"/company_users": listed("CompanyUser.jsonld"),
 			"/company_users/{id}": item("CompanyUser.jsonld"),
 			"/2024/users": {
@@ -3212,6 +5117,10 @@ export type AdminUserResource = {
 		assert.match(
 			generated,
 			/\/\*\* Filters of GET \/2024\/users\. \*\/\nexport type User2024Filters = \{\n\trole\?: string;\n\};\n\/\*\* Filters of GET \/companies\/\{companyId\}\/users\. \*\/\nexport type UserCompanyFilters = User2024Filters;/,
+		);
+		assert.match(
+			generated,
+			/export type UserCompaniesFilters = \{\n\tcompany\?: string;\n\};/,
 		);
 	});
 
