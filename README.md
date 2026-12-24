@@ -380,15 +380,16 @@ The command reads the OpenAPI and the Hydra documentation of a running API and w
 
 | In the documentation | In the model |
 |----------------------|--------------|
-| A property that is read-only, or that none of the standard writes of the route accepts: its `POST`, `PUT` and `PATCH`, not a write route of its own | `readonly`. A property that only the `POST` accepts is writable: the model does not tell a creation from an update |
+| A property that is read-only, or that none of the standard writes accepts: the `POST`, `PUT` and `PATCH` of the routes that return this model, not a write route of its own | `readonly`. A property that only the `POST` accepts is writable: the model does not tell a creation from an update |
 | A nullable property | Optional: `note?: string`, or `note?: string \| null` with `--keep-null-values` |
 | A relation returned as an IRI | `CompanyIri`, or `Company \| CompanyIri` when the resource declares the property filter and has no serialization groups: the filter then embeds the relation once one of its properties is selected |
 | A relation that the serialization groups embed | `Embedded<{ name: string }, CompanyIri>`, with the embedded properties |
 | An enumeration | The union of its values |
-| A property that is only written, such as a password | Not in the model: a `UserBody` type is written next to it, for the `body` option of the service |
+| A property that is only written, such as a password | Not in the model: when the route of the resource takes one, a `UserBody` type is written next to the model, for the `body` option of the service. Another route where the item is read, such as `/admin/users/{id}`, gets a body of its own, `AdminUserBody`, when it takes one that `UserBody` does not have. These bodies are the model and what is only written: they also accept a property of the model that the route ignores |
 | A route that returns a resource in another serialization than its item, such as a collection with groups of its own | A model named after that route, such as `UserList` for the collection of the resource and `CompanyUser` for `/companies/{companyId}/users`, with the routes that return it in its comment |
-| A write route of its own that takes the resource with other groups, such as `POST /register` | A body named after that route, such as `AccountRegisterBody`, with the routes that take it in its comment. What the documentation requires is required, unless a `PATCH` takes the body too |
-| An object that is not a resource: a DTO, what a custom operation takes or returns | A plain type under its own name, such as `TaskStats`, without an IRI, with the routes that use it in its comment. Two of them that share a name take the one of their resource and their groups: `UserStats`, `TaskStats` |
+| A write route of its own that takes the resource with other groups, such as `POST /register` | A body named after that route, such as `AccountRegisterBody`, with the routes that take it in its comment. What the documentation requires is required, except in a `PATCH`, where only what the route adds to the resource is |
+| A body that is a list, such as the one of `PATCH /users/bulk` | The list, named after its route, `UserBulkBody`, whatever its elements are: a resource, a DTO, an object described in place, IRIs, numbers. Under a path that holds no resource, such as `/me/favorites`, a list of a resource or of one of its DTOs, `Book.FavoriteInput`, is written too, a list of another DTO gives the type of the DTO, and any other list gives nothing. In a `PUT` or a `PATCH`, the elements that are a resource take their identifier even when the documentation leaves it out |
+| An object that is not a resource: a DTO, what a custom operation takes or returns | A plain type under its own name, such as `TaskStats`, without an IRI, with the routes that use it in its comment. One that is only taken requires what its own schema requires, and its properties that are not nullable and have no default. Two of them that share a name take the one of their resource and their groups: `UserStats`, `TaskStats` |
 
 ```ts
 export type UserIri = Iri<"api/users">;
@@ -407,15 +408,24 @@ export type UserList = {
 };
 /** Returned by GET /api/companies/{companyId}/employees. */
 export type UserCompanyEmployees = UserList;
+/** List taken by PATCH /api/users/bulk. */
+export type UserBulkBody = {
+  id: number;
+  name?: string;
+  email?: string;
+  plainPassword?: string;
+}[];
 /** Taken by POST /api/register. */
 export type UserRegisterBody = {
   email: string;
   plainPassword: string;
   locale?: string;
 };
+/** Filters of GET /api/users, GET /api/companies/{companyId}/employees. */
 export type UserFilters = {
   name?: string;
 };
+/** Sorting of GET /api/users, GET /api/companies/{companyId}/employees. */
 export type UserSort = "name";
 // As a service: entityServiceBuilder<UserResource>(api, "/api/users")
 export type UserResource = {
@@ -430,6 +440,7 @@ export type UserResource = {
 export type UserCompanyEmployeesResource = {
   iri: UserIri;
   model: User;
+  body: UserBody;
   collection: UserCompanyEmployees;
   filters: UserFilters;
   sortBy: UserSort;
@@ -439,16 +450,45 @@ const users = entityServiceBuilder<UserResource>(api, "/api/users");
 const companies = entityServiceBuilder<CompanyResource>(api, "/api/companies"); // its `children` hold `employees: UserCompanyEmployeesResource`
 const employees = await companies.sub(1, "employees").getAll();
 const registered = await api.post<Item<User, UserIri>, UserRegisterBody>("/api/register").fetch({ email, plainPassword });
+const renamed = await api.patch<Collection<User, UserIri>, UserBulkBody>("/api/users/bulk").fetch([{ id: 1, name: "Ada" }]);
 ```
 
 The model of a resource is the one of its item, read on its shortest route when it has several, `/users/{id}` rather than `/admin/users/{id}`, and on the one that has writes when two are as short. The types of a resource follow each other and end with its `UserResource` type, written after the types it names, which holds what its service needs, the `body`, `collection`, `filters`, `sortBy` and `output` of the resource, and whose comment declares that service: on the path of the route, through `sub` from the service of the resource whose `children` list the route, or on a template such as `` `/api/depots/${depotId}/shipments` `` for a route under a placeholder that no resource type lists, which does not compile until the placeholder is given; `pagination: "partial"` is added by hand, `UserResource & { pagination: "partial" }` or `"UserResource.pagination": "\"partial\""` in the `types` of the config file, since the documentation of a partial collection is the same as any other. The resource type of a route whose items are read there too takes their model, `AdminUserResource` with `model: AdminUser`. The comment of every other model gives the routes that return it, to type them with `fetchBuilder` or with a service of their own. A few rules name these models and bodies:
 
 - Another serialization of the collection of the resource is `UserList`, and what its `POST` or its `PUT` and `PATCH` return is `UserCreated` or `UserUpdated`. A model or a body of any other route is named after that route: its segments in order, the collection of a resource under the name of that resource, and the name of the resource first when the route does not hold its collection. `/companies/{companyId}/users` gives `CompanyUser`, `/admin/users` gives `AdminUser`, `/tickets/{id}/raw` gives `TicketRaw`, `/companies/{companyId}/employees` gives `UserCompanyEmployees` and `POST /register` gives `AccountRegisterBody`. A segment that is no resource is written as it is, or in the singular its placeholder gives: `DepotShipment` for `/depots/{depotId}/shipments`.
-- Two routes share a type when they return or take the same properties, or the same serialization groups and property names whatever their validation groups, which API Platform folds into the schema of each operation; a route that takes what the standard writes take gets none. The first route declares the type and each other one is an alias of it, `export type MeBlogPost = BlogPostList`, so that a name follows its route when the API changes.
-- A collection route that has a type of its own, a model, the model of its items, a body, its filters or its sorting, gets a resource type of its own, `UserCompanyEmployeesResource`, which takes the rest from the resource, with the comment that declares its service; its `output` is the one of the writes of the route when it has some, and where its items have a model of their own, `AdminUser`, its body is deduced from that model, with an `AdminUserBody` when its writes take properties the model does not hold. A route that shares everything gets none, and is read with `from`. A collection route one segment under an item is listed in `children`, by that segment, for `companies.sub(1, "employees")`: in the type of the route the item is read on, `AdminUserResource` for `/admin/users/{userId}/tasks`. Where that route has no type of its own, or the collection is deeper, it is read with `from` or through a service built on its path.
+- When different bodies would have the same name, their method tells them apart: `UserBulkCreateBody` for the `POST` of `/users/bulk`, `UserBulkUpdateBody` for its `PATCH` and `UserBulkReplaceBody` for its `PUT`. A list leaves its name to a single body: it is `UserListBody` on the collection of the resource, `CompanyUserListBody` on another one such as `/companies/{companyId}/users`, and `UserStatusListBody` for `/users/status` when `/users/{id}/status` takes a single one.
+- Two routes share a model when they return the same properties, or the same serialization groups and property names whatever their validation groups, which API Platform folds into the schema of each operation. They share a body when they take the same properties and require the same ones. A write route of its own gets none when it takes what the route of the resource takes, the same properties or the same serialization groups, unless it takes a list. The first route declares the type and each other one is an alias of it, `export type MeBlogPost = BlogPostList`, so that a name follows its route when the API changes. A route whose name another type has is listed in the comment of the type it shares.
+- A collection route that has a type of its own, a model, the model of its items, a body, its filters or its sorting, gets a resource type of its own, `UserCompanyEmployeesResource`, which takes the rest from the resource, with the comment that declares its service; its `output` is the one of the writes of the route when it has some, and its `body` is what they take, such as `AdminUserBody` or an input class, the one of the `POST` when the `PATCH` takes another, else the one of the resource unless its items have a model of their own. A route that shares everything gets none, and is read with `from`. A collection route one segment under an item is listed in `children`, by that segment, for `companies.sub(1, "employees")`: in the type of the route the item is read on, `AdminUserResource` for `/admin/users/{userId}/tasks`. Where that route has no type of its own, or the collection is deeper, it is read with `from` or through a service built on its path.
 - A name that is taken puts the name of the resource first, `UserCompany` when `CompanyUser` is a class of the API. When that one is taken too, the serialization groups name the type, `UserMade` for `user:made` and `UserFull` without group, and a number comes last: `TodoList2` when `TodoList` is a resource.
 
-In collection members and relations, API Platform writes the IRI of the item route the class declares first, and an item read on another of its routes carries the URL of that route: the IRI type of a class with several item routes accepts all of them, such as `Iri<"products"> | Iri<"admin/products">`. A model of another route is the model of a service of its own, `entityServiceBuilder<AdminPageResource>(api, "/admin/pages")`, whose writes are the ones of that route. Such a service reaches its route with an id, `get(member.id)` or `update(member.id, body)`: an IRI, or an item sent back with its `@id`, goes to the route of the IRI.
+A service writes one item at a time: a list is sent with `fetchBuilder`, which takes a body as it is. A relation in it is an IRI or an object to create, never the resource as it was read. `UserBulkBody[number]` is the type of one element, whose arrays are `readonly`, as in `WriteBody`.
+
+API Platform documents an operation of its own with a single resource. For a list, describe the body in the `openapi` of the operation, from a component that the OpenAPI document holds under `components.schemas`, and read it in the processor:
+
+```php
+use ApiPlatform\OpenApi\Model\Operation;
+use ApiPlatform\OpenApi\Model\RequestBody;
+
+// Before `new Patch()`, whose route `/users/{id}` would take the request
+new Patch(
+    uriTemplate: '/users/bulk',
+    read: false,
+    deserialize: false,
+    validate: false,
+    processor: UserBulkProcessor::class,
+    openapi: new Operation(requestBody: new RequestBody(content: new \ArrayObject([
+        'application/merge-patch+json' => ['schema' => [
+            'type' => 'array',
+            'items' => ['allOf' => [
+                ['$ref' => '#/components/schemas/User-user.write.jsonMergePatch'],
+                ['type' => 'object', 'required' => ['id'], 'properties' => ['id' => ['type' => 'integer']]],
+            ]],
+        ]],
+    ]))),
+),
+```
+
+In collection members and relations, API Platform writes the IRI of the item route the class declares first, and an item read on another of its routes carries the URL of that route: the IRI type of a class with several item routes accepts all of them, such as `Iri<"products"> | Iri<"admin/products">`. A model of another route is the model of a service of its own, `entityServiceBuilder<AdminPageResource>(api, "/admin/pages")`, whose writes are the ones of that route. A service on another route than the one of the IRIs, with a model of its own or not, reaches its route with an id, `get(member.id)` or `update(member.id, body)`: an IRI, or an item sent back with its `@id`, goes to the route of the IRI. That route ignores what only the other one takes, without an error: `admins.update(member["@id"], { plainPassword })` calls `/users/1`, and the password does not change.
 
 A class without an item route is read on its collection, the one under the fewest other resources when it has several, or on a creation route when it has none. API Platform builds its IRIs on a route of its own, which it documents nowhere and which follows none of these paths: the IRI type of such a class accepts any path, `Iri<string, string | number>`.
 
@@ -486,7 +526,7 @@ await books.getAll({ filters: { isbm: "9780000000000" } }); // compile error: no
 await books.getAll({ sortBy: [{ id: "isbn", desc: false }] }); // compile error: not sorted by it
 ```
 
-- `isbn` and `isbn[]` are one filter that takes a value or a list of them, `publishedAt[after]` a filter that takes an object, and `order[title]` a name of the sorting. The parameters that `QueryOptions` sends itself, the pagination and `properties`, are left out, as is a name the client refuses to send.
+- `isbn` and `isbn[]` are one filter that takes a value or a list of them, `publishedAt[after]` a filter that takes an object, and `order[title]` a name of the sorting. The parameters that `QueryOptions` sends itself, the pagination and `properties`, are left out, as is a name the client refuses to send. A name can start with `!` or `!!`, as a custom filter that excludes values may have it: `"!status"?: string`.
 - A boolean, an enumeration, the keys of an object and the choice between a value and a list are checked. Where the documentation says a string or a number, the service takes either, since both are sent the same way, and a `Date` under a key.
 - Every resource that has a collection gets both types, `{}` and `never` when its documentation lists no filter or no sorting: a service declared with them then takes none.
 - Routes that document the same parameters share their types, whose comment names them when there are several: a route that takes the filters of the collection is typed by the resource type itself, in `children` when it is under an item, or read through the same service with `from`. A route that documents other parameters gets types of its own, named and commented after that route, such as `CompanyBookFilters` for `/companies/{companyId}/books`, which the resource type of that route holds.
@@ -534,10 +574,10 @@ npx apiplatform-fetch-builder generate https://api.example.com/api src --config 
 ```
 
 - `rename` gives a generated type a new name, which the whole file then uses.
-- `types` writes by hand the type of a generated type, or of a property: `UserRegisterBody.locale`, or `User.settings.locale` through nested objects, where an array or a map adds nothing to the path; a key of a resource type is one too, `UserResource.pagination`, or `CompanyResource.children.employees`, which also adds a child the command does not list. The type replaces everything after the colon, `null` included, and can use the generated types and `Iri`, `AnyIri`, `Embedded` and `WriteBody`, or any other type through an inline import, `import("./roles").Role`. The property stays optional or `readonly` when it was, and a `?` after it makes it optional.
+- `types` writes by hand the type of a generated type, or of a property: `UserRegisterBody.locale`, or `User.settings.locale` through nested objects, where an array or a map adds nothing to the path; a key of a resource type is one too, `UserResource.pagination`, or `CompanyResource.children.employees`, which also adds a child the command does not list. The type replaces everything after the colon, `null` included, and can use the generated types and `Iri`, `AnyIri`, `Embedded` and `WriteBody`, or any other type through an inline import, `import("./roles").Role`. The property stays optional or `readonly` when it was, and a `?` after it makes it optional. A property of a type that only stands for another one, `MeBlogPost.title`, changes in the type they share.
 - `skip` leaves out of the file:
   - a whole resource, by the name of its model: `"Invoice"` removes its models on other routes, its bodies, its filters, its sorting, its resource types and its entries in the `children` of other resources. A relation to it is then its IRI, `Order.invoice: InvoiceIri`, and `InvoiceIri` stays as long as a kept type names it;
-  - any other type, or a property, by its name: `"UserBody"`, `"User.email"`, `"UserResource.sortBy"`. A type that a kept type uses cannot be left out: the command names the properties that use it, such as `Task.assignee`, to leave them out too or to write them by hand. A resource type is the exception: it loses the key or the child whose type is left out, except its `collection`, and is left out itself with its model or its IRI type.
+  - any other type, or a property, by its name: `"UserBody"`, `"User.email"`, `"UserResource.sortBy"`. A type that a kept type uses cannot be left out: the command names the properties that use it, such as `Task.assignee`, to leave them out too or to write them by hand. A resource type is the exception: it loses the key or the child whose type is left out, except its `collection`, and is left out itself with its model or its IRI type, as is `AdminUserBody` with the `AdminUser` it is made from.
 - `types` and `skip` take the generated names or the new ones, and a name that is both is the generated one. A name or a property that the generated file does not have stops the command, so that a change never stops applying silently when the API changes; so does a change made twice, such as a property both written by hand and left out, or a change to a type that `skip` leaves out with its resource.
 
 API Platform leaves the null values out of its responses, hence the optional properties. For an API that returns them, because some or all of its resources set `skip_null_values` to `false`, `--keep-null-values` writes every nullable property as `note?: string | null`:
@@ -634,7 +674,7 @@ controller.abort(); // `pending` and `listed` reject with an AbortError
 | `pageIndex` | `number` | 0-based page index |
 | `pageSize` | `number` | Items per page. Ignored unless the API allows it (`pagination_client_items_per_page`); a resource with `strictQueryParameterValidation` answers 400 instead |
 | `sortBy` | `QuerySort[]`: `{ id: SortPath, desc: boolean }` | Sort fields (type-safe), sent as `order[name]=asc` or `desc` |
-| `filters` | `QueryFilter[]`: `{ id: PropertyPath \| string, value: ... }`, or an object | Filters: property paths are suggested, any other filter name (`exists`, a custom one) is accepted. An object holds one property per filter, `{ status: "active", exists: { email: true } }`, and its `null` and `undefined` properties are left out. On a service that checks its filters, an object typed with any name, such as a `Record<string, string>`, still passes: TypeScript takes it for any set of optional properties. An array is sent as one `name[]` parameter per value, so an empty array does not filter. A record is sent as one `name[key]` parameter per entry, and an entry can be an array or a record in turn: `{ team: ["/teams/1"] }` under `owner` is sent as `owner[team][]`. A date goes in a record, as the date filter of API Platform expects: `{ after: date }`, `{ before: date }`; it is sent as an ISO string, and an entry that is `null` or `undefined` is left out |
+| `filters` | `QueryFilter[]`: `{ id: PropertyPath \| string, value: ... }`, or an object | Filters: property paths are suggested, any other filter name (`exists`, a custom one) is accepted, made of letters, digits, `_`, `.` and `-` after one or two `!` at most. An object holds one property per filter, `{ status: "active", exists: { email: true } }`, and its `null` and `undefined` properties are left out. On a service that checks its filters, an object typed with any name, such as a `Record<string, string>`, still passes: TypeScript takes it for any set of optional properties. An array is sent as one `name[]` parameter per value, so an empty array does not filter. A record is sent as one `name[key]` parameter per entry, and an entry can be an array or a record in turn: `{ team: ["/teams/1"] }` under `owner` is sent as `owner[team][]`. A date goes in a record, as the date filter of API Platform expects: `{ after: date }`, `{ before: date }`; it is sent as an ISO string, and an entry that is `null` or `undefined` is left out |
 | `properties` | `SelectionPath[]` | Partial response selection. Ignored by a resource that does not declare the property filter; a resource with `strictQueryParameterValidation` answers 400 instead |
 
 Only the options that are set are sent; the API defaults apply to the others.

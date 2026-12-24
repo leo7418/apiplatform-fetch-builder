@@ -2,7 +2,8 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import { generate, type Config } from "./generate.ts";
+import { type Config } from "./config.ts";
+import { generate } from "./generate.ts";
 
 const USAGE =
 	'Usage: apiplatform-fetch-builder generate <api-url | openapi.json> <output> [--hydra docs.jsonld] [--header "Name: value"] [--keep-null-values] [--config config.json]';

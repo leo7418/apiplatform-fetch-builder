@@ -1288,6 +1288,42 @@ describe("fetch-builder security", () => {
 		);
 	});
 
+	test("should send a filter whose name starts with one or two exclamation marks", async () => {
+		const queries: string[] = [];
+		global.fetch = async (input) => {
+			queries.push(decodeURIComponent(new URL(input.toString()).search));
+			return new Response(JSON.stringify({ items: [] }), { status: 200 });
+		};
+		const items = fetcher.get<{ items: object[] }>("/items");
+
+		await items
+			.withQuery({ filters: { "!status": ["a", "b"], "!!owner.id": 1 } })
+			.fetch();
+		await items.withQuery({ filters: [{ id: "!status", value: "a" }] }).fetch();
+
+		assert.deepEqual(queries, [
+			"?!status[]=a&!status[]=b&!!owner.id=1",
+			"?!status=a",
+		]);
+		for (const id of ["!", "!!!status", "sta!tus", "!a]b"]) {
+			await assert.rejects(
+				() => items.withQuery({ filters: [{ id, value: 1 }] }).fetch(),
+				{ name: "TypeError", message: `Unsafe filter key: "${id}"` },
+			);
+		}
+		await assert.rejects(
+			() => items.withQuery({ filters: { price: { "!gt": 1 } } }).fetch(),
+			{ name: "TypeError", message: 'Unsafe nested filter key: "!gt"' },
+		);
+		await assert.rejects(
+			() =>
+				items
+					.withQuery({ sortBy: [{ id: "!title" as "title", desc: false }] })
+					.fetch(),
+			{ name: "TypeError", message: 'Unsafe sortBy key: "!title"' },
+		);
+	});
+
 	test("assertSafeKey: should not throw on valid dot-notation key", async () => {
 		global.fetch = async () =>
 			new Response(JSON.stringify({ items: [] }), {
@@ -1880,7 +1916,7 @@ describe("fetch-builder nested filters", () => {
 						filters: [{ id: "owner", value: { team: { "a]b": 1 } } }],
 					})
 					.fetch(),
-			{ name: "TypeError", message: 'Unsafe filter sub-key key: "a]b"' },
+			{ name: "TypeError", message: 'Unsafe nested filter key: "a]b"' },
 		);
 		for (const value of [[{ team: "/teams/1" }], ["a", null], [new Date()]]) {
 			await assert.rejects(
@@ -1912,7 +1948,7 @@ describe("fetch-builder nested filters", () => {
 					// @ts-expect-error a relation is filtered by its IRI
 					.withQuery({ filters: [{ id: "team", value: team }] })
 					.fetch(),
-			{ name: "TypeError", message: 'Unsafe filter sub-key key: "@id"' },
+			{ name: "TypeError", message: 'Unsafe nested filter key: "@id"' },
 		);
 	});
 });
